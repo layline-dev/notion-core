@@ -1,31 +1,16 @@
 # notion-core
 
-A small, read-only, synchronous Notion reader built on the Python
-[notion-client](https://github.com/ramnes/notion-sdk-py) SDK, a
-community-maintained library.
+notion-core is a small, synchronous Python library for reading Notion data.
 
-> **Status: in development.** Nothing is released yet. This README grows with
-> the code; the sections below describe what exists today.
+It wraps the community-maintained
+[notion-client](https://github.com/ramnes/notion-sdk-py) SDK and adds what a
+reliable read needs: automatic pagination, checks on response types,
+pagination and completion markers, opt-in retries with backoff, request
+pacing, and one exception type with a stable `kind`. It returns Notion's
+JSON as plain dicts, with no model layer of its own.
 
-It reads databases, data sources, pages, block children and property values,
-and returns Notion's JSON as it arrives, checked before anything in it is
-returned.
-
-## What it does not do
-
-- It never writes to Notion.
-- It is not a general HTTP client: it talks to `https://api.notion.com` only.
-- It does not recurse through block trees, convert content, or cache.
-- It keeps no global clients and does nothing at import time.
-- It has no async API.
-
-## Compatibility
-
-| | Supported |
-|---|---|
-| Python | 3.11, 3.12, 3.13, 3.14 |
-| notion-client | 3.1 and later 3.x |
-| httpx | 0.28.1 and later 0.x |
+Use notion-client directly if you need writes, async, or endpoints this
+library does not cover.
 
 ## Install
 
@@ -33,10 +18,143 @@ returned.
 pip install notion-core
 ```
 
-## Contributing
+The integration behind your token needs read access only.
 
-See [CONTRIBUTING.md](CONTRIBUTING.md).
+## Quick start
 
-## License
+```python
+import os
 
-BSD 3-Clause. See [LICENSE](LICENSE).
+from notion_core import open_reader
+
+with open_reader(token=os.environ["NOTION_TOKEN"]) as reader:
+    page = reader.get_page(os.environ["NOTION_PAGE_ID"])
+    print(page["id"])
+```
+
+## Querying a database
+
+In Notion's API, a database is a container for one or more data sources.
+Each data source holds pages and a property schema. You query a data
+source, and you find its ID on the database object:
+
+```python
+import os
+
+from notion_core import open_reader
+
+token = os.environ["NOTION_TOKEN"]
+with open_reader(token=token, max_attempts=3, min_interval_seconds=0.35) as reader:
+    database = reader.get_database(os.environ["NOTION_DATABASE_ID"])
+    data_source_id = database["data_sources"][0]["id"]
+    done = {"property": "Status", "status": {"equals": "Done"}}
+    for page in reader.query_pages(data_source_id, filter=done):
+        print(page["id"])
+```
+
+The database ID is the 32-character ID in the database's Notion URL.
+`filter` and `sorts` use Notion's query format and your property names;
+`get_data_source()` returns the data source's property schema.
+`max_attempts=3` retries rate limits and transient failures, and
+`min_interval_seconds=0.35` keeps this reader under Notion's average of
+about three requests a second.
+
+**An iteration is not atomic.** The iterators fetch one batch at a time. If
+a later batch fails (a malformed or incomplete answer, or a rate limit after
+the last attempt), the items of earlier batches have already been yielded.
+If you need all or nothing, collect the items first and act on them only
+when the iterator has finished.
+
+## Handling errors
+
+Ordinary read failures raise `ReadError`. Its `kind` says what happened:
+
+```python
+from notion_core import ReadError
+
+try:
+    page = reader.get_page(page_id)
+except ReadError as error:
+    if error.kind not in ("limited", "transient"):
+        raise
+    schedule_retry(after=error.retry_after)  # seconds Notion asked for, or None
+```
+
+| `kind` | Meaning | Retried |
+|---|---|---|
+| `limited` | Notion is rate limiting (429, 529) | Up to `max_attempts` |
+| `transient` | A 409 or 5xx, a timeout, a dropped connection, or a successful response that is not JSON | Up to `max_attempts` |
+| `blocked` | Notion is blocking this integration | No |
+| `denied` | The token is invalid or lacks access (401, 403) | No |
+| `missing` | No such object, or it is not shared with the integration (404) | No |
+| `invalid` | An argument was refused before sending, or a 400 `validation_error` | No |
+| `malformed` | Notion's answer did not have the expected shape | No |
+| `incomplete` | Notion marked its answer incomplete | No |
+| `closed` | The reader was used after it was closed | No |
+| `fatal` | Anything else, such as a redirect or a failure to set up | No |
+
+`ReadError` also has `status` (HTTP status or `None`), `code` (Notion's
+documented error code, such as `object_not_found`, or `None`) and
+`retry_after` (seconds Notion asked to wait, or `None`). It can be pickled.
+
+## Reader methods
+
+| Method | Returns |
+|---|---|
+| `get_database(database_id)` | The database object |
+| `get_data_source(data_source_id)` | The data source object, with its property schema |
+| `get_page(page_id)` | The page object |
+| `query_pages(data_source_id, *, filter=None, sorts=None)` | An iterator over the matching pages. `filter` and `sorts` are copied when you call it |
+| `iter_block_children(block_id, *, page_size=100)` | An iterator over the direct children of a block or page. It does not recurse |
+| `iter_property_items(page_id, property_id)` | An iterator over every item of one page property, for relation, people and rich-text properties longer than the 25 items a page object holds |
+
+The iterators are lazy and follow every cursor. Once the reader is closed,
+advancing one raises `ReadError` (`closed`). Use one reader per thread.
+
+## Options
+
+`open_reader()` takes keyword arguments only and checks them all first.
+
+| Argument | Default | |
+|---|---|---|
+| `token` | required | The integration's secret. It is sent to `api.notion.com` only |
+| `notion_version` | `"2025-09-03"` | The `Notion-Version` header. It must support data sources |
+| `timeout_seconds` | `30` | Limit for each phase of a request (connect, send, wait for the answer) |
+| `max_attempts` | `1` | Attempts per request, counting the first. Only `limited` and `transient` are retried; a `Retry-After` over 30 seconds is not waited for, and the error carries it |
+| `min_interval_seconds` | `0` | Least time between two requests on this reader, retries included |
+| `trust_env` | `False` | Let httpx read proxy and certificate settings from the environment |
+
+## Security and logging
+
+The reader does not include the token in its own error messages or log
+records, and does not copy the text of Notion's error messages into them.
+It refuses IDs and pagination cursors that contain the token, literally or
+after one percent-decoding pass. Query filters and the content Notion
+returns are application data and are not inspected. Requests go to
+`https://api.notion.com` only; redirects are not followed.
+
+Retries are logged at `INFO` on the `notion_core` logger. The SDK's own log
+is discarded. httpx and httpcore log through your application's logging
+configuration, which this package does not change. The detailed rules are
+in the [reference](https://github.com/layline-dev/notion-core/blob/main/docs/reference.md).
+
+## Compatibility and versioning
+
+Python 3.11 to 3.14, notion-client 3.1 and later 3.x, httpx 0.28.1 and later
+0.x. The public API is `open_reader`, `Reader` (as a type), `ReadError` and
+`__version__`; modules starting with `_` are internal. Before 1.0 a minor
+release may change it, with a `DeprecationWarning` for one minor release
+where possible
+([changelog](https://github.com/layline-dev/notion-core/blob/main/CHANGELOG.md)).
+
+## Security reports, contributing, license
+
+[SECURITY.md](https://github.com/layline-dev/notion-core/blob/main/SECURITY.md)
+says how to report a vulnerability privately, and
+[CONTRIBUTING.md](https://github.com/layline-dev/notion-core/blob/main/CONTRIBUTING.md)
+how to contribute. BSD 3-Clause
+([LICENSE](https://github.com/layline-dev/notion-core/blob/main/LICENSE));
+parts are adapted from
+[django-notion-sync](https://github.com/layline-dev/django-notion-sync)
+under the MIT License
+([NOTICE](https://github.com/layline-dev/notion-core/blob/main/NOTICE)).

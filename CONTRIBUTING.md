@@ -50,24 +50,34 @@ cd /tmp && /tmp/notion-core-smoke/bin/python /path/to/notion-core/scripts/smoke_
 
 ## Tests never reach the network
 
-The socket entry points (`connect`, `connect_ex`, `create_connection`,
-`getaddrinfo`) are replaced with refusals twice: for the whole process when
-the `tests` package is imported, before anything imports `notion_core`, and
-per test by an autouse fixture in `tests/conftest.py` that fails the test on
-any attempt. A test that starts a fresh interpreter imports `tests` first so
-the guard is in place there too, and `scripts/smoke_test.py` installs the
-same guard before its imports. This is a safety net for Python code, not a
-sandbox. Don't add tests that need a real token or the real API.
+The suite talks to a fake Notion at the HTTP boundary
+(`tests/fake_notion.py`). Tests reach it through `open_reader()` with the
+private `notion_core._reader._runtime` replaced, a trusted test seam rather
+than an extension point. Independently of that, `tests/conftest.py` replaces
+the socket entry points (`connect`, `connect_ex`, `create_connection`,
+`getaddrinfo`) with refusals before `notion_core` is imported, restores them
+when the session ends, and fails any test during which a connection was
+attempted. The import check in `tests/test_package.py` and
+`scripts/smoke_test.py` install their own minimal guard. This is a safety
+net for Python code, not a sandbox. Don't add tests that need a real token
+or the real API.
 
 ## Conventions
 
-- Internal modules start with `_` and may change without notice.
+- Internal modules start with `_`. The public names are listed under
+  "Compatibility and versioning" in the README; anything else may change
+  without notice.
 - Absolute imports at module top. An inline import needs `# noqa: PLC0415`
   and a reason.
+- Never enter the SDK client's context (`with Client(...)`): in
+  notion-client 3.1 it replaces the httpx client the reader built, with its
+  transport and settings.
 - No exception message or log line may contain the token or Notion's error
-  message text. Don't add global logging filters or change other libraries'
-  logger levels.
+  message text. A `ReadError` must not chain to the exception it came from:
+  build it inside the handler, raise it outside. Don't add global logging
+  filters or change other libraries' logger levels.
 - Nothing in code, tests, docs or commit messages names a real workspace,
   host or customer, or uses a real Notion ID. Made-up credentials in tests
   are assembled from parts so secret scanners do not flag them.
-- A user-visible change gets a line in `CHANGELOG.md`.
+- A user-visible change gets a line in `CHANGELOG.md`. A change to a public
+  name or a `ReadError` kind follows the deprecation policy in the README.

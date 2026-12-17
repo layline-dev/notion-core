@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.27.0"]
 build-backend = "hatchling.build"
 
 [project]
@@ -7,8 +7,9 @@ name = "notion-core"
 dynamic = ["version"]
 description = "A small, read-only, synchronous Notion reader built on the notion-client Python SDK, with strict response checks, bounded retries and redacted errors."
 readme = "README.md"
+authors = [{ name = "Layline LLC" }]
 license = "BSD-3-Clause"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.11"
 keywords = ["notion", "notion-api", "notion-client", "reader", "pagination"]
 classifiers = [
@@ -39,7 +40,6 @@ Changelog = "https://github.com/layline-dev/notion-core/blob/main/CHANGELOG.md"
 Issues = "https://github.com/layline-dev/notion-core/issues"
 
 [dependency-groups]
-# `uv sync` installs this group by default.
 dev = [
     "mypy>=2.4.1",
     "pre-commit>=4.0",
@@ -59,11 +59,13 @@ include = [
     "src",
     "tests",
     "scripts",
+    "docs",
     "README.md",
     "CHANGELOG.md",
     "CONTRIBUTING.md",
     "SECURITY.md",
     "LICENSE",
+    "NOTICE",
 ]
 
 [tool.ruff]
@@ -82,7 +84,6 @@ ban-relative-imports = "all"
 "scripts/**" = ["S101", "S106", "T20"]
 
 [tool.pytest.ini_options]
-pythonpath = ["."]
 testpaths = ["tests"]
 addopts = "--strict-markers --strict-config"
 
@@ -98,7 +99,4 @@ skip_covered = true
 [tool.mypy]
 python_version = "3.11"
 files = ["src/notion_core"]
-mypy_path = "src"
-# All of src is strict.
 strict = true
-warn_unused_ignores = true
