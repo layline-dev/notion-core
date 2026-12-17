@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[codz]
+
+# Build output
+build/
+dist/
+*.egg-info/
+
+# Environments
+.venv/
+venv/
+.env
+.envrc
+
+# Tool caches and reports
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+# Packaging credentials
+.pypirc
