@@ -167,7 +167,8 @@ def test_finishing_an_iterator_early_leaves_the_reader_open(
     children = reader.iter_block_children(BLOCK_ID)
     next(children)
     if finish == "close":
-        children.close()
+        # Typed as an Iterator; a caller may still close the generator it is.
+        children.close()  # type: ignore[attr-defined]
     del children
     assert reader.get_page(PAGE_ID) == page()
 

@@ -58,7 +58,9 @@ def error(
         body["code"] = code
     if additional_data is not None:
         body["additional_data"] = additional_data
-    return httpx.Response(status, json=body, headers=headers)
+    # Some tests send raw bytes header values next to str ones. httpx accepts
+    # the mix at runtime, but its type hints want one or the other.
+    return httpx.Response(status, json=body, headers=headers)  # type: ignore[arg-type]
 
 
 def page(number: int = 1) -> dict[str, Any]:

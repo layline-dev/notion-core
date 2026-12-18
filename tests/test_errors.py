@@ -337,12 +337,14 @@ def test_str_is_the_message_alone() -> None:
     assert "invalid" in repr(err)
 
 
-@pytest.mark.parametrize(
-    "copy_error",
+COPY_ERROR: list[Callable[[Any], Any]] = [
     # Unpickles only what this test just pickled.
-    [lambda err: pickle.loads(pickle.dumps(err)), copy.copy],  # noqa: S301
-    ids=["pickle", "copy"],
-)
+    lambda err: pickle.loads(pickle.dumps(err)),  # noqa: S301
+    copy.copy,
+]
+
+
+@pytest.mark.parametrize("copy_error", COPY_ERROR, ids=["pickle", "copy"])
 def test_errors_survive_pickle_and_copy(
     make_reader: MakeReader, notion: FakeNotion, copy_error: Callable[[Any], Any]
 ) -> None:
