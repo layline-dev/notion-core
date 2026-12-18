@@ -1,0 +1,166 @@
+# notion-core reference
+
+The detailed rules behind the [README](https://github.com/layline-dev/notion-core/blob/main/README.md).
+Details here that are not in the README (exact punctuation, limits and log
+wording) may change in a minor release.
+
+## Arguments
+
+`open_reader()` checks every argument before it builds anything, and raises
+`ReadError` with kind `invalid` naming the argument, never its value.
+
+- `token`: printable ASCII without spaces (it goes into an HTTP header).
+- `notion_version`: `YYYY-MM-DD` in ASCII digits. The shape is checked, not
+  the date; Notion rejects versions it does not know.
+- `timeout_seconds`: above 0 and at most 86 400. It applies separately to
+  connecting, sending, waiting for the answer and waiting for a pooled
+  connection; it is not a deadline for the whole request. The SDK receives
+  it in whole milliseconds, at least 1 ms.
+- `max_attempts`: an integer of at least 1.
+- `min_interval_seconds`: from 0 to 86 400.
+- `trust_env`: `True` or `False`.
+
+IDs are checked when a method is called, before anything is sent:
+
+- Object IDs (database, data source, page, block) are UUIDs in ASCII hex,
+  with or without dashes. Braces, `urn:uuid:` and path characters are
+  refused, so an ID can never add a path segment or a query.
+- A property ID is the `id` of the property exactly as Notion returns it,
+  often percent-encoded (`%3AUPa`). It may contain letters, digits,
+  `-._~!$&'()*+,;=:@` and complete `%XX` escapes, and goes into the request
+  path unchanged: escapes stay encoded, and how a server decodes them is up
+  to the server. After one decoding pass it must not be `.` or contain `..`,
+  so `%2E%2E` is refused while the double-encoded `%252E%252E` is sent as
+  given.
+- No ID may contain the token, as given or after one percent-decoding pass.
+- `page_size` for `iter_block_children` is an integer from 1 to 100.
+
+## Query filter and sorts
+
+`filter` is a mapping and `sorts` a list or tuple of mappings, or `None`.
+Their contents must be JSON-compatible: dicts, lists, tuples, strings,
+finite numbers, booleans and `None`. They are encoded the way httpx encodes
+a request body (`json.dumps` with `ensure_ascii=False` and
+`allow_nan=False`, then UTF-8), and decoded again into an independent copy
+when `query_pages()` is called. That means:
+
+- Changing your own objects later, even between pages, does not change what
+  is sent.
+- Values that cannot be encoded as JSON fail when `query_pages()` is
+  called, with kind `invalid`: NaN or infinity, sets, bytes, other objects,
+  a string with a lone surrogate, an integer with more digits than the
+  interpreter converts to text, or nesting too deep for the `json` module
+  to encode. Exceptions raised by custom containers while their contents
+  are being read may propagate unchanged.
+- String subclasses, such as members of a `(str, Enum)`, are sent as their
+  string value.
+- Keys that are not strings are converted as `json.dumps` converts them:
+  `1` becomes `"1"`, `True` becomes `"true"`. Other key types are refused.
+  A mapping whose keys collide once converted, such as `1` and `"1"`, is
+  refused as `invalid`: `json.dumps` would send both, a duplicate key.
+
+Filters, sorts and the content Notion returns are application data. The
+reader does not inspect them for secrets.
+
+## Response checks
+
+Each answer is checked before anything in it is returned.
+
+- A single object must be a JSON object whose `object` is `database`,
+  `data_source` or `page`, as asked for.
+- Every batch of a list must have `object` `"list"`, a `results` array and a
+  boolean `has_more`. Each item must be an object of the endpoint's type:
+  `block` for block children, `property_item` for property items, and
+  `page` for queries. A query can also return data sources (notion-client
+  3.1 describes the endpoint as returning "a list of Pages and/or Data
+  Sources"); those are skipped. Any other item, including one whose
+  `object` is missing, empty or not a string, makes the batch `malformed`.
+- With `has_more` true, `next_cursor` must be a non-empty string that can be
+  encoded as UTF-8, has not been seen before in the same iteration, and
+  does not contain the token as given or once percent-decoded. The cursor
+  is sent exactly as received. With `has_more` false, `next_cursor` must be
+  null or absent.
+- `request_status`, when present at the top level of an answer (a list, a
+  single object, or a single property item), must indicate completion and
+  must not contain a non-null `incomplete_reason`. `"incomplete"` raises
+  `incomplete`; anything else is `malformed`. Nested objects are not
+  checked.
+- `iter_property_items` accepts a single `property_item` as the first
+  answer, for properties that are not paginated. A later page must be a
+  list.
+
+A batch that fails a check yields nothing, so every item an iterator has
+yielded came from a batch that passed.
+
+## Errors
+
+| Answer or failure | `kind` |
+|---|---|
+| `public_api_request_blocked` as the error code or as `additional_data.rate_limit_reason`, at any status | `blocked` |
+| 429 or 529 | `limited` |
+| 401 or 403 | `denied` |
+| 404 | `missing` |
+| 400 with code `validation_error` | `invalid` |
+| 409, or 500 to 599 | `transient` |
+| A timeout, a connection that could not be made or broke, a body that cannot be decompressed, or a 2xx answer that is not JSON | `transient` |
+| Any other status (a redirect, another 4xx, 600 or above), a local protocol error, an unsupported scheme, a proxy error, or an unexpected exception | `fatal` |
+
+`code` is kept only when it is one of the codes Notion documents; any other
+value is dropped and the status decides the kind. A code that happens to
+equal the token still classifies the error but is not copied.
+
+The message names the status, a documented code, or the type of a local
+failure. It never contains Notion's error message. A `ReadError` is never
+chained to the SDK or httpx exception that produced it. If a read is made
+inside an application's exception handler, Python may keep that
+application's exception as its context. Exceptions that are not read
+failures, such as `KeyboardInterrupt`, are not translated.
+
+## Retries and pacing
+
+Only `limited` and `transient` failures are retried, up to `max_attempts`
+attempts in total. The SDK's own retries are turned off, so one attempt is
+exactly one HTTP request. A data source query is a read and is retried like
+the others.
+
+- `Retry-After` is read as seconds (ASCII digits, optionally with a
+  decimal part) or as an HTTP date. A date in the past means 0. A date
+  without a zone (`-0000`) is taken as UTC.
+- A `Retry-After` of up to 30 seconds is waited for.
+- A longer one is not waited for and not retried: the error is raised with
+  `retry_after` set, or `None` if the number is too large for a float.
+- Without a usable `Retry-After`, the wait is a random time between zero and
+  `min(30, 2 ** (attempt - 1))` seconds.
+
+`min_interval_seconds` is the least time between the end of one request and
+the start of the next on the same reader. It covers all methods, retries
+and the pages of an iteration. Readers do not share pacing.
+
+## Logging
+
+- `notion_core`, at `INFO`: one record per retry, with the kind, status,
+  attempt number and wait. At `WARNING`: a failure to close the reader
+  after an error inside its `with` block. No record carries the token or
+  Notion's message text.
+- The SDK's logger is created outside the logging tree, with a handler that
+  discards every record. It never reaches your handlers.
+- httpx logs each request line at `INFO`; it holds object IDs, property IDs
+  and cursors, which is why IDs and cursors carrying the token are refused.
+  httpcore logs connection steps and the status and headers of each
+  response at `DEBUG`. Configure those loggers as your application needs.
+
+## Environment
+
+By default the reader reads no environment variables or configuration
+files: httpx's proxy variables, `SSL_CERT_FILE` and `SSL_CERT_DIR` are
+ignored, and certificates are verified against the certifi bundle httpx
+uses. `trust_env=True` lets httpx read them.
+
+## What it does not do
+
+- Write to Notion: there are no create, update, delete or upload calls.
+- Talk to anything but `https://api.notion.com`, follow redirects, or accept
+  a URL, an HTTP client or a transport.
+- Recurse through block trees, convert content, or cache.
+- Keep global clients or do anything at import time.
+- Offer an async API.

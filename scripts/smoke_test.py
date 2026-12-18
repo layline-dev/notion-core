@@ -8,7 +8,8 @@ the built wheel was installed into:
 A test run from the repository root can pass against the source files while
 the wheel is broken or missing a module. This one fails unless the package is
 imported from site-packages. It sends nothing over the network: the socket
-entry points are replaced with refusals before anything else is imported.
+entry points are replaced with refusals before anything else is imported,
+and requests are answered by a canned transport.
 """
 
 import socket
@@ -18,38 +19,69 @@ from typing import Any
 attempts: list[str] = []
 
 
-def refusal(name: str) -> Any:
-    def refuse(*args: Any, **kwargs: Any) -> Any:
-        attempts.append(name)
-        raise OSError(f"{name} is blocked in the smoke test")
-
-    return refuse
+def refuse(*args: Any, **kwargs: Any) -> Any:
+    attempts.append("blocked")
+    raise OSError("network access is blocked in the smoke test")
 
 
-socket.socket.connect = refusal("socket.connect")  # type: ignore[method-assign]
-socket.socket.connect_ex = refusal("socket.connect_ex")  # type: ignore[method-assign]
-socket.create_connection = refusal("create_connection")
-socket.getaddrinfo = refusal("getaddrinfo")
+socket.socket.connect = socket.socket.connect_ex = refuse  # type: ignore[method-assign]
+socket.create_connection = socket.getaddrinfo = refuse
 
 assert "notion_core" not in sys.modules, "notion_core imported before the guard"
 
 import importlib.util  # noqa: E402
+import json  # noqa: E402
+from importlib import metadata  # noqa: E402
 from pathlib import Path  # noqa: E402
+from unittest import mock  # noqa: E402
+
+import httpx  # noqa: E402
 
 import notion_core  # noqa: E402
+from notion_core import _reader  # noqa: E402
 
 location = Path(notion_core.__file__).resolve()
 assert "site-packages" in location.parts, f"imported from the source tree: {location}"
 assert (location.parent / "py.typed").exists(), "py.typed missing from the wheel"
+assert notion_core.__version__ == metadata.version("notion-core")
 assert importlib.util.find_spec("django") is None, "django is installed"
-assert "django" not in sys.modules
+
+DATABASE_ID = "00000000-0000-4000-8000-0000000000d1"
+TOKEN = "-".join(["smoke", "token"])
+seen: list[httpx.Request] = []
+
+
+def answer(request: httpx.Request) -> httpx.Response:
+    seen.append(request)
+    body = {"object": "database", "id": DATABASE_ID}
+    return httpx.Response(200, content=json.dumps(body).encode())
+
+
+runtime = _reader._Runtime(transport=httpx.MockTransport(answer))
+with (
+    mock.patch.object(_reader, "_runtime", lambda: runtime),
+    notion_core.open_reader(token=TOKEN) as reader,
+):
+    database = reader.get_database(DATABASE_ID)
+
+assert database == {"object": "database", "id": DATABASE_ID}
+(request,) = seen
+assert str(request.url) == f"https://api.notion.com/v1/databases/{DATABASE_ID}"
+assert request.headers["Notion-Version"] == "2025-09-03"
+
+try:
+    reader.get_database(DATABASE_ID)
+except notion_core.ReadError as error:
+    assert error.kind == "closed"
+else:
+    raise AssertionError("a closed reader answered")
 
 # The guard itself, so a broken guard cannot pass silently.
 try:
     socket.create_connection(("127.0.0.1", 9))
 except OSError:
     pass
-assert attempts == ["create_connection"], attempts
+assert attempts == ["blocked"], attempts
 
 print(
     f"notion-core {notion_core.__version__} OK from {location.parent}", file=sys.stderr

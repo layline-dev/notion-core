@@ -1,40 +1,52 @@
 import subprocess
 import sys
-from importlib import resources
-from pathlib import Path
+from importlib import metadata, resources
 
 import notion_core
 
-ROOT = Path(__file__).resolve().parents[1]
+
+def test_public_names() -> None:
+    assert sorted(notion_core.__all__) == [
+        "ReadError",
+        "Reader",
+        "__version__",
+        "open_reader",
+    ]
+    for name in notion_core.__all__:
+        assert getattr(notion_core, name) is not None
 
 
-def test_the_version_is_a_string() -> None:
-    assert isinstance(notion_core.__version__, str)
+def test_version_matches_the_installed_metadata() -> None:
+    assert notion_core.__version__ == metadata.version("notion-core")
 
 
 def test_ships_type_information() -> None:
     assert resources.files("notion_core").joinpath("py.typed").is_file()
 
 
+# Run in a fresh interpreter, so modules other tests imported don't count.
+# It has its own guard, installed before notion_core is imported.
+IMPORT_CHECK = """
+import socket, sys
+assert "notion_core" not in sys.modules, "notion_core imported before the guard"
+tried = []
+def refuse(*args, **kwargs):
+    tried.append(args)
+    raise OSError("blocked")
+socket.socket.connect = socket.socket.connect_ex = refuse
+socket.create_connection = socket.getaddrinfo = refuse
+import notion_core
+loaded = sorted(m for m in sys.modules if m.split(".")[0] == "django")
+assert not loaded, loaded
+assert not tried, tried
+"""
+
+
 def test_importing_pulls_in_no_django_and_opens_no_connection() -> None:
-    # A fresh interpreter, so modules other tests imported don't count. It
-    # does not inherit this process's guard, so it installs its own (by
-    # importing the tests package) before importing notion_core.
-    script = (
-        "import sys\n"
-        "import tests\n"
-        "from tests import _network\n"
-        "assert _network.imported_before_guard is False\n"
-        "import notion_core\n"
-        "loaded = sorted(m for m in sys.modules if m.split('.')[0] == 'django')\n"
-        "assert not loaded, loaded\n"
-        "assert not _network.attempts, _network.attempts\n"
-    )
     result = subprocess.run(  # noqa: S603
-        [sys.executable, "-c", script],
+        [sys.executable, "-c", IMPORT_CHECK],
         capture_output=True,
         text=True,
         check=False,
-        cwd=ROOT,
     )
     assert result.returncode == 0, result.stderr

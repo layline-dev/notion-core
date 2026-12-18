@@ -6,4 +6,37 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
-[Unreleased]: https://github.com/layline-dev/notion-core/commits/main
+## [0.1.0] - Unreleased
+
+First release.
+
+### Added
+
+- `open_reader()` and `Reader`: a read-only, synchronous session built on
+  the notion-client Python SDK, with `get_database`, `get_data_source`,
+  `get_page`, `query_pages`, `iter_block_children` and
+  `iter_property_items`. Results are Notion's JSON as plain dicts; the
+  iterators are lazy and follow every cursor.
+- `ReadError` with the kinds `invalid`, `denied`, `missing`, `blocked`,
+  `limited`, `transient`, `incomplete`, `malformed`, `closed` and `fatal`,
+  and the attributes `status`, `code` and `retry_after`. Messages never
+  interpolate the token or copy Notion's message text, and `code` holds only
+  error codes Notion documents. It survives pickling and copying.
+- Checks on every answer before anything in it is returned: object types,
+  including the item type of each list endpoint, list envelopes,
+  `request_status` on every kind of answer, and cursors that are missing,
+  left over, repeated, cannot be encoded or contain the token (as given or
+  once percent-decoded). Queries skip data sources in their results.
+- Bounded retries owned by the reader (`max_attempts`), honouring
+  `Retry-After` up to 30 seconds and raising the error with `retry_after`
+  when Notion asks for longer, with full-jitter backoff otherwise, and pacing
+  shared by all methods of a reader (`min_interval_seconds`).
+- Validation of IDs and arguments before anything is built or sent,
+  including refusing the token where an ID goes. Query filters and sorts are
+  copied, as JSON, when a query starts; keys that collide once converted to
+  JSON strings (`1` and `"1"`) are refused.
+- `trust_env` (default `False`) to let httpx read proxy and certificate
+  settings from the environment.
+
+[Unreleased]: https://github.com/layline-dev/notion-core/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/layline-dev/notion-core/releases/tag/v0.1.0
