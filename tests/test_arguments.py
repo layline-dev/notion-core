@@ -38,7 +38,7 @@ def test_open_reader_returns_a_reader_with_the_defaults() -> None:
 
 def test_open_reader_takes_keywords_only() -> None:
     with pytest.raises(TypeError):
-        open_reader(TOKEN)  # type: ignore[misc]
+        open_reader(TOKEN)  # type: ignore[call-arg]
 
 
 BAD_OPTIONS: list[dict[str, Any]] = [
@@ -420,7 +420,7 @@ def test_filter_mappings_and_keys_are_sent_as_json(
     # are converted as json.dumps converts them.
     notion.add("POST", f"/v1/data_sources/{DATA_SOURCE_ID}/query", ok(listing([])))
     query = MappingProxyType({"and": [nested(20)], 1: True})
-    list(make_reader().query_pages(DATA_SOURCE_ID, filter=query))
+    list(make_reader().query_pages(DATA_SOURCE_ID, filter=query))  # type: ignore[arg-type]
     assert notion.body(0) == {"filter": {"and": [nested(20)], "1": True}}
 
 
@@ -456,7 +456,7 @@ def test_converted_keys_that_do_not_collide_are_sent(
     notion.add("POST", f"/v1/data_sources/{DATA_SOURCE_ID}/query", ok(listing([])))
     query = {"and": [{1: "a", "2": "b", False: "c", None: "d"}]}
     sorts = [{"property": "Name", 7: "x"}]
-    list(make_reader().query_pages(DATA_SOURCE_ID, filter=query, sorts=sorts))
+    list(make_reader().query_pages(DATA_SOURCE_ID, filter=query, sorts=sorts))  # type: ignore[arg-type]
     assert notion.body(0) == {
         "filter": {"and": [{"1": "a", "2": "b", "false": "c", "null": "d"}]},
         "sorts": [{"property": "Name", "7": "x"}],

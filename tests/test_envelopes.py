@@ -395,7 +395,7 @@ def test_a_late_property_item_is_malformed(
     assert err.kind == "malformed"
 
 
-SINGLE = {
+SINGLE: dict[str, tuple[str, Callable[[Reader], Any]]] = {
     "database": (
         f"/v1/databases/{DATABASE_ID}",
         lambda reader: reader.get_database(DATABASE_ID),

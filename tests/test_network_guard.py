@@ -27,9 +27,9 @@ def test_a_real_httpx_client_cannot_connect(no_network: list[str]) -> None:
 ADDRESS = ("127.0.0.1", 9)
 
 
-def _connect() -> object:
+def _connect() -> None:
     with socket.socket() as sock:
-        return sock.connect(ADDRESS)
+        sock.connect(ADDRESS)
 
 
 def _connect_ex() -> object:

@@ -13,7 +13,7 @@ uv run pre-commit install        # optional: run ruff and mypy on every commit
 
 ## Checks
 
-A pull request needs all of these to pass:
+CI runs these, and a pull request needs all of them to pass:
 
 ```console
 uv run ruff check .              # lint
@@ -29,7 +29,8 @@ the combined line and branch figure coverage.py reports.
 Ruff does both lint and formatting. Don't add black or isort.
 
 To test another supported Python or dependency version, sync a separate
-environment and pin the dependency in it:
+environment and pin the dependency in it (CI runs every supported Python, and
+the lowest versions `pyproject.toml` allows on Python 3.11):
 
 ```console
 UV_PROJECT_ENVIRONMENT=/tmp/notion-core-py311 uv sync --frozen --python 3.11
@@ -39,7 +40,7 @@ uv pip install --python /tmp/notion-core-py311/bin/python "httpx==0.28.1"
 
 To check the built package rather than the source tree, build it, install
 the wheel into a fresh environment outside the repository, and run the smoke
-test from there:
+test from there (CI does the same):
 
 ```console
 uv build

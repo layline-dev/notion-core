@@ -1,0 +1,107 @@
+name: CI
+
+# Runs on pull requests to main, against the PR merged into main. main
+# changes only through those merges, and the release workflow tests the tag
+# again before publishing. workflow_dispatch runs it on any branch by hand.
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          python-version: "3.13"
+      - run: uv sync --locked
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run mypy
+      - run: uv lock --check
+
+  test:
+    # Every supported Python, on the versions pinned in uv.lock.
+    name: py${{ matrix.python }}
+    needs: lint
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          python-version: ${{ matrix.python }}
+      - run: uv sync --frozen
+      - name: Versions under test
+        run: uv pip list | grep -Ei '^(httpx|notion-client) '
+      - run: uv run --no-sync pytest
+
+  lowest-bounds:
+    # The oldest versions the metadata allows, so the declared minimums are
+    # tested and not just claimed.
+    name: lowest allowed versions
+    needs: lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          python-version: "3.11"
+      - run: uv venv
+      - run: uv pip install --resolution lowest-direct --group dev --editable .
+      - run: uv pip list
+      - run: uv run --no-sync pytest
+
+  coverage:
+    # One fixed environment, so the floor in pyproject.toml means one thing.
+    needs: lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          python-version: "3.13"
+      - run: uv sync --locked
+      - run: uv run pytest --cov --cov-report=term
+
+  wheel:
+    # Builds the wheel, installs it alone, and runs the smoke test from
+    # outside the checkout, so a wheel that lacks a module cannot pass.
+    name: wheel installs and works
+    needs: lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          python-version: "3.11"
+      - run: uv build
+      - run: uvx twine check --strict dist/*
+      - name: Smoke test
+        working-directory: ${{ runner.temp }}
+        run: |
+          uv venv plain
+          uv pip install --python plain/bin/python "$GITHUB_WORKSPACE"/dist/*.whl
+          plain/bin/python "$GITHUB_WORKSPACE/scripts/smoke_test.py"
