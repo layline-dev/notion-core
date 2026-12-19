@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 from notion_core._checks import is_object_id
 from notion_core._errors import ReadError
 from notion_core._responses import check_request_status
-from notion_core.schema import _ENCODING, _SHORT, Property, Schema
+from notion_core.schema import _ENCODING, _READ_ONLY, _SHORT, Schema
 
 _ARRAY_LIMIT = 100
 
@@ -37,19 +37,14 @@ def encode(schema: Schema, values: Mapping[str, object]) -> dict[str, dict[str, 
         raise ValueError("Expected a mapping of property names to values.")
     result = {}
     for name, value in values.items():
-        try:
-            prop = schema.by_name(name) if isinstance(name, str) else None
-        except KeyError:
-            # Raise outside the handler: KeyError carries the supplied name.
-            prop = None
-        if prop is None:
+        kind = schema._property_type(name) if isinstance(name, str) else None
+        if kind is None:
             raise ValueError("Unknown property name.")
-        result[name] = {prop.type: _encode(prop, value)}
+        result[name] = {kind: _encode(schema, name, kind, value)}
     return result
 
 
-def _encode(prop: Property, value: object) -> object:
-    kind = prop.type
+def _encode(schema: Schema, name: str, kind: str, value: object) -> object:
     codec = _ENCODING.get(kind)
     if codec == "text":
         return _text(value)
@@ -73,8 +68,8 @@ def _encode(prop: Property, value: object) -> object:
         return value
     if codec == "choice":
         if kind == "multi_select":
-            return [_option(prop, item) for item in _items(value)]
-        return None if value is None else _option(prop, value)
+            return [_option(schema, name, item) for item in _items(value)]
+        return None if value is None else _option(schema, name, value)
     if codec == "ids":
         items = _items(value)
         if not all(is_object_id(item) for item in items):
@@ -82,7 +77,7 @@ def _encode(prop: Property, value: object) -> object:
         if kind == "people":
             return [{"object": "user", "id": item} for item in items]
         return [{"id": item} for item in items]
-    if prop.read_only:
+    if kind in _READ_ONLY:
         raise ValueError("Property is read-only.")
     raise ValueError("Unsupported property type.")
 
@@ -107,10 +102,11 @@ def _items(value: object) -> list[Any]:
     )
 
 
-def _option(prop: Property, value: object) -> dict[str, str]:
-    for option in prop.options:
-        if isinstance(value, str) and option["name"] == value:
-            return {"id": option["id"]}
+def _option(schema: Schema, name: str, value: object) -> dict[str, str]:
+    if isinstance(value, str):
+        option_id = schema._option_id(name, value)
+        if option_id is not None:
+            return {"id": option_id}
     raise ValueError("Expected an existing option name.")
 
 

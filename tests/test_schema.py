@@ -162,6 +162,18 @@ def test_future_config_and_exact_ids():
     assert [c.kind for c in old.diff(other)] == ["removed", "added"]
 
 
+@pytest.mark.parametrize("duplicate", ["id", "name"])
+@pytest.mark.parametrize("field", ["options", "groups"])
+def test_ambiguous_status_entries(field, duplicate):
+    first = {"id": "a", "name": "Open"}
+    second = {"id": "b", "name": "Closed"}
+    second[duplicate] = first[duplicate]
+    config = {"options": [], "groups": []}
+    config[field] = [first, second]
+    with pytest.raises(ValueError, match="Ambiguous option or group"):
+        Schema(source(State=prop("status", **config)))
+
+
 def test_snapshot():
     options = [{"id": "o", "name": "Open", "color": "green"}]
     groups = [{"name": "Doing", "id": "g", "option_ids": ["o"]}]
