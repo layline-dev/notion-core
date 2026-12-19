@@ -8,7 +8,7 @@ any exception handler, so it chains to nothing that could quote the value.
 import json
 import re
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, TypeGuard
 from urllib.parse import unquote
 
 from notion_core._errors import ReadError
@@ -53,21 +53,25 @@ def holds_token(value: str, token: str) -> bool:
     return token in value or token in unquote(value)
 
 
+def is_object_id(value: object) -> TypeGuard[str]:
+    return isinstance(value, str) and bool(_OBJECT_ID.fullmatch(value))
+
+
 def object_id(value: object, name: str, token: str) -> str:
-    if not isinstance(value, str) or not _OBJECT_ID.fullmatch(value):
+    if not is_object_id(value):
         raise invalid(f"{name} must be a Notion ID: 32 hex digits, dashes optional.")
     if holds_token(value, token):
         raise invalid(f"{name} must not contain the token.")
     return value
 
 
-def property_id(value: object, token: str) -> str:
+def property_id(value: object, token: str | None) -> str:
     if not isinstance(value, str) or not _PROPERTY_ID.fullmatch(value):
         raise invalid(
             "property_id must be a property ID as Notion returns it, "
             "percent-encoded where needed."
         )
-    if holds_token(value, token):
+    if token is not None and holds_token(value, token):
         raise invalid("property_id must not contain the token.")
     decoded = unquote(value)
     # "." and ".." are dot segments, which URL handling collapses into the

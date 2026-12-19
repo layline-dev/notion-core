@@ -1,0 +1,271 @@
+from datetime import date, datetime
+from decimal import Decimal
+
+import pytest
+
+from notion_core import Schema
+from notion_core.values import DateRange, decode, encode, validate
+from tests.fake_notion import PAGE_ID
+from tests.test_schema import prop, source
+
+DAY = date(2026, 1, 1)
+TIME = datetime.fromisoformat("2026-01-01T09:00:00Z")
+OPTIONS = [{"name": "Green", "id": "g"}]
+
+
+def wire(kind, value, **meta):
+    return {"type": kind, kind: value, **meta}
+
+
+@pytest.mark.parametrize(
+    "kind,raw,expected",
+    [
+        ("title", [{"plain_text": "A"}, {"plain_text": "B"}], "AB"),
+        ("rich_text", [], ""),
+        ("select", None, None),
+        ("status", {"name": "Open"}, "Open"),
+        ("multi_select", [{"name": "A"}], ["A"]),
+        ("people", [{"id": PAGE_ID}], [PAGE_ID]),
+        ("relation", [], []),
+        ("checkbox", False, False),
+        ("number", 0, 0),
+        ("phone_number", None, None),
+        ("url", "u", "u"),
+        ("date", None, None),
+        ("date", {"start": "2026-01-01"}, DAY),
+        (
+            "date",
+            {"start": TIME.isoformat(), "end": TIME.isoformat()},
+            DateRange(TIME, TIME),
+        ),
+        ("date", {"start": "2026-01-01T09:00:00", "time_zone": "UTC"}, TIME),
+        ("created_time", TIME.isoformat(), TIME),
+        ("last_edited_by", {"id": PAGE_ID}, PAGE_ID),
+        ("unique_id", {"prefix": "X", "number": 0}, "X-0"),
+        ("unique_id", {"number": 3}, 3),
+        ("formula", wire("boolean", False), False),
+        ("formula", wire("date", {"start": DAY.isoformat()}), DAY),
+        ("rollup", wire("number", 0), 0),
+        ("rollup", wire("array", [wire("number", 1), wire("select", None)]), [1, None]),
+    ],
+)
+def test_decode_parity(kind, raw, expected):
+    assert decode({"X": wire(kind, raw)}) == {"X": expected}
+
+
+def test_raw_fallback():
+    props = {"X": wire("future", {"nested": []}, id="p")}
+    result = decode(props)
+    result["X"]["nested"].append(1)
+    assert props == {"X": wire("future", {"nested": []}, id="p")}
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        None,
+        {},
+        {"type": "number"},
+        wire("checkbox", 0),
+        wire("date", {"start": "bad"}),
+        wire("relation", [], has_more=True),
+        wire("relation", [], has_more=0),
+        wire("title", [{}]),
+        wire("people", [{"id": PAGE_ID}] * 25),
+        wire("rich_text", [{"plain_text": "x"}] * 25),
+        wire("rollup", {"type": "incomplete"}),
+        wire("rollup", wire("array", [wire("relation", [], has_more=True)])),
+        wire("number", 1, next_cursor="next"),
+        wire("number", 1, request_status={"type": "incomplete"}),
+        wire("select", {}),
+        wire("people", {}),
+        wire("title", "not a list"),
+    ],
+)
+def test_incomplete_or_malformed(entry):
+    with pytest.raises(ValueError):
+        decode({"X": entry})
+
+
+def single(kind, value):
+    schema = Schema(source(X=prop(kind, options=OPTIONS)))
+    assert validate(schema, {"X": value}) is None
+    return encode(schema, {"X": value})["X"][kind]
+
+
+@pytest.mark.parametrize(
+    "kind,value,expected",
+    [
+        ("number", 0, 0),
+        ("number", Decimal("2.25"), 2.25),
+        ("number", Decimal("2"), 2),
+        ("number", None, None),
+        ("checkbox", False, False),
+        ("people", [PAGE_ID], [{"object": "user", "id": PAGE_ID}]),
+        ("relation", (PAGE_ID,), [{"id": PAGE_ID}]),
+        ("relation", None, []),
+        ("date", DAY, {"start": DAY.isoformat(), "end": None}),
+        (
+            "date",
+            DateRange(TIME, TIME),
+            {"start": TIME.isoformat(), "end": TIME.isoformat()},
+        ),
+        ("date", None, None),
+        ("email", "", None),
+        ("url", "x" * 2000, "x" * 2000),
+        ("phone_number", None, None),
+        ("title", "", []),
+        ("rich_text", None, []),
+        ("select", "Green", {"id": "g"}),
+        ("multi_select", {"Green"}, [{"id": "g"}]),
+        ("status", "Green", {"id": "g"}),
+        ("select", None, None),
+        ("multi_select", None, []),
+    ],
+)
+def test_wire_parity(kind, value, expected):
+    assert single(kind, value) == expected
+
+
+@pytest.mark.parametrize(
+    "kind,value",
+    [
+        ("number", True),
+        ("number", "1"),
+        ("number", float("nan")),
+        ("number", float("inf")),
+        ("number", Decimal("sNaN")),
+        ("number", Decimal("1e99999")),
+        ("checkbox", None),
+        ("checkbox", 0),
+        ("date", DateRange(DAY, TIME)),
+        ("date", "today"),
+        ("date", DateRange(TIME, datetime(2026, 1, 1))),
+        ("date", DateRange(DAY, date.min)),
+        ("people", "x"),
+        ("relation", ["bad"]),
+        ("people", [PAGE_ID] * 101),
+        ("title", 5),
+        ("title", "a" * 200001),
+        ("rich_text", "\ud800"),
+        ("email", "a" * 201),
+        ("url", 1),
+        ("phone_number", "x" * 201),
+        ("multi_select", ["Green"] * 101),
+        ("select", "New"),
+        ("multi_select", ["Green", "New"]),
+        ("status", "g"),
+        ("formula", False),
+        ("rollup", None),
+        ("future", 1),
+        ("files", []),
+        ("created_time", TIME),
+    ],
+)
+def test_invalid(kind, value):
+    with pytest.raises(ValueError):
+        single(kind, value)
+
+
+def test_supplied_only():
+    schema = Schema(source(X=prop("checkbox"), Y=prop("title", "t")))
+    assert encode(schema, {}) == {}
+    assert encode(schema, {"X": False}) == {"X": {"checkbox": False}}
+    for bad in [{"Unknown": 1}, [], {"X": 1}]:
+        with pytest.raises(ValueError):
+            encode(schema, bad)
+
+
+def test_additional_invalid_inputs():
+    for entry in [
+        wire("date", []),
+        wire("title", [{"plain_text": 1}]),
+        wire("relation", [{"id": "bad"}]),
+        wire("people", [{"id": ""}]),
+        wire("unique_id", {"number": []}),
+        wire("number", 1, incomplete_reason="limit"),
+    ]:
+        with pytest.raises(ValueError):
+            decode({"X": entry})
+    with pytest.raises(ValueError):
+        decode([])
+    with pytest.raises(ValueError):
+        single("number", 10**500)
+
+
+def test_preview_boundary():
+    ids = [{"id": PAGE_ID}] * 25
+    assert decode({"X": wire("relation", ids, has_more=False)}) == {"X": [PAGE_ID] * 25}
+    with pytest.raises(ValueError):
+        decode({"X": wire("relation", ids)})
+
+
+@pytest.mark.parametrize("kind", ["email", "phone_number", "url"])
+@pytest.mark.parametrize("operation", [validate, encode])
+def test_short_text_redaction(kind, operation):
+    schema = Schema(source(X=prop(kind)))
+    with pytest.raises(ValueError) as caught:
+        operation(schema, {"X": "private-marker\ud800"})
+    assert "private-marker" not in repr(caught.value)
+    assert caught.value.__context__ is None
+    assert caught.value.__cause__ is None
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "title",
+        "rich_text",
+        "number",
+        "checkbox",
+        "select",
+        "multi_select",
+        "status",
+        "date",
+        "url",
+        "email",
+        "phone_number",
+        "people",
+        "relation",
+    ],
+)
+def test_native_property(kind):
+    field = Schema(source(X=prop(kind, options=OPTIONS))).by_name("X")
+    assert field.writable and not field.read_only and not field.unsupported
+    single(kind, False if kind == "checkbox" else None)
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "formula",
+        "rollup",
+        "created_time",
+        "last_edited_time",
+        "created_by",
+        "last_edited_by",
+        "unique_id",
+        "button",
+        "verification",
+        "files",
+        "future",
+    ],
+)
+def test_non_native_property(kind):
+    schema = Schema(source(X=prop(kind)))
+    field = schema.by_id("p")
+    unsupported = kind in ("files", "future")
+    assert not field.writable
+    assert field.read_only is not unsupported
+    assert field.unsupported is unsupported
+    with pytest.raises(ValueError, match="Unsupported" if unsupported else "read-only"):
+        encode(schema, {"X": None})
+
+
+def test_units():
+    prefix = "x" * 1999
+    assert single("title", prefix + "💚") == [
+        {"type": "text", "text": {"content": x}} for x in (prefix, "💚")
+    ]
+    assert len(single("rich_text", "💚" * 100000)) == 100
+    assert len(single("relation", [PAGE_ID] * 100)) == 100

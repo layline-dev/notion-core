@@ -191,11 +191,86 @@ identity and the affected values, fetching complete property items as needed.
 If they match, do not repeat the write. Stop on conflict, incomplete data or
 failed readback; never automatically replay the PATCH.
 
+## Schema snapshots
+
+`reader.get_schema(source_id)` calls `get_data_source` with the configured
+revision (tested with `2025-09-03` and `2026-12-01`). It keeps the reader's
+retry, completion and error rules. It also checks the returned source UUID
+(case and standard dashes do not matter) and property definitions. A mismatch
+or malformed snapshot raises a redacted `ReadError` of kind `malformed`.
+
+`notion_core.Schema(raw_data_source)` performs no request. Supply a complete
+`data_source` object with `id` and a `properties` dict keyed by name. Each
+definition needs a unique property ID, a type and its configuration object;
+a supplied name must match the key. Options need unambiguous IDs and names.
+Invalid local input raises `ValueError`. This checks structure, not every
+provider-specific configuration rule or whether permissions hide properties.
+
+- `source_id` preserves the returned spelling. `raw` includes source metadata;
+  `properties` maps names to detached `notion_core.schema.Property` objects.
+- `by_name(name)` and `by_id(property_id)` use exact keys (`KeyError` on
+  absence); `by_type(kind)` returns a tuple in source order. Inspect `name`,
+  `id`, `type`, `raw`, `config`, `options` and `groups`. For relations inspect
+  `config` for `database_id`, `data_source_id` and sync details when present.
+  Changing input or returned dictionaries does not change the snapshot.
+- `schema.by_name("Done").writable` means the native encoder supports the
+  type. `read_only` identifies known read-only types such as formula and
+  rollup. `unsupported` covers files and unknown types without assuming they
+  are read-only. These flags do not check permissions or guarantee that
+  Notion will accept a particular write.
+- `old.diff(new)` returns a tuple of `Change` records with `kind`, `before`
+  and `after` (absent sides are `None`). Only equal source UUIDs and exact
+  property IDs pair. No name, position or decoded-ID guesses: unmatched
+  definitions are `removed` or `added`, even across sources with identical
+  names. A `renamed` record can accompany `type`; for unchanged types,
+  `options` compares the ordered option definitions, and `config` includes
+  groups and other property metadata. Source-level metadata is not compared.
+  The diff describes the snapshots; it neither plans nor applies migrations.
+
+## Property values
+
+Import `validate`, `encode`, `decode` and `DateRange` from `notion_core.values`.
+`validate(schema, values)` returns `None` or raises `ValueError`. `encode`
+performs the same checks and returns a new `raw_properties` dict. Use exact
+property names. Neither checks required fields, permissions, total request
+size or snapshot freshness. Only supplied properties are encoded; an empty
+mapping is not a valid writer update. No automatic schema lookup or refresh.
+
+| Type | Python input | Clear |
+|---|---|---|
+| title, rich_text | Plain text, split into at most 100 chunks of 2,000 UTF-16 units | `None` or empty string → `[]` |
+| checkbox | `True` or `False` only | Use `False` |
+| number | Finite int, float or Decimal, not bool; fractional decimals convert to float and may lose precision | `None` → null |
+| date | date, datetime or ordered `DateRange(start, end)` of like kind and timezone awareness; no zone inferred | `None` → null |
+| url, email, phone_number | Strings up to 2,000, 200 and 200 UTF-16 units respectively; syntax not checked | `None` or empty string → null |
+| select, status | Existing option name, encoded by ID to avoid creating options | `None` → null, subject to server rules |
+| multi_select | Existing option names | `None` or empty collection → `[]` |
+| people, relation | User or page UUID strings | `None` or empty collection → `[]` |
+
+Collections are lists, tuples, sets or frozensets of at most 100 items;
+sets are sorted. Read-only, file and unknown properties cannot be encoded.
+
+`decode(page["properties"])` returns a separate name-to-value dict. Keep the
+original for annotations, links, metadata and exact JSON. Text becomes plain
+text, choices become names, people and relations become IDs. Dates and audit
+timestamps become Python dates/datetimes or ranges; named zones on naive
+times require local zoneinfo data. Audit users become IDs, unique IDs become
+numbers or prefixed strings, and formulas and rollups expose their results
+(including nested array values). Files and unknown types return copies of
+the type-specific raw value. This is not a lossless round trip.
+
+Decoding never fetches more data. Incomplete markers, pending cursors and
+unavailable rollups raise `ValueError`. Without an explicit `has_more: false`,
+25 or more title, rich-text, people, relation or rollup array items are
+ambiguous and refused, even if exactly complete. No local decoder can detect
+all silent omissions or incomplete calculations. For authoritative values,
+use `iter_property_items` explicitly and inspect the complete raw results.
+
 ## What it does not do
 
 - Move or trash pages, edit blocks or schemas, or upload files.
 - Talk to anything but `https://api.notion.com`, follow redirects, or accept
   a URL, an HTTP client or a transport.
-- Recurse through block trees, convert content, or cache.
+- Recurse through block trees, convert document content, or cache.
 - Keep global clients or do anything at import time.
 - Offer an async API.

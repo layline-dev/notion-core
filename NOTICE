@@ -5,7 +5,8 @@ This product is licensed under the BSD 3-Clause License; see LICENSE.
 
 Parts of src/notion_core/_failures.py and src/notion_core/_reader.py (error
 classification, Retry-After parsing, read retries with backoff, pacing and
-cursor handling) are adapted from django-notion-sync
+cursor handling), src/notion_core/schema.py and src/notion_core/values.py
+(property definitions and value conversions) are adapted from django-notion-sync
 (https://github.com/layline-dev/django-notion-sync), which is distributed
 under the following license:
 
