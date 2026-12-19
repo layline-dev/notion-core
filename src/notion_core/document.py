@@ -77,10 +77,29 @@ class Document:
         raise KeyError("Block not in this snapshot.")
 
     def plain_text(self) -> str:
-        lines = [node._display for node in self.walk()]
-        lines.extend(
-            f"[gap: {issue.reason}]"
-            for issue in self.issues
-            if not issue.path or issue.path[0] != "properties"
-        )
+        # Block IDs are unique. Index gaps once rather than rebuilding paths
+        # or scanning all issues at every node.
+        gaps: dict[str, list[str]] = {}
+        trailing = []
+        for issue in self.issues:
+            marker = f"[gap: {issue.reason}]"
+            if not issue.path:
+                trailing.append(marker)
+            elif issue.path[0] != "properties":
+                gaps.setdefault(issue.affected_id, []).append(marker)
+
+        lines = []
+        stack: list[Block | str] = list(reversed(self.blocks))
+        while stack:
+            entry = stack.pop()
+            if isinstance(entry, str):
+                lines.append(entry)
+                continue
+            lines.append(entry._display)
+            # A child list can stop after a retained prefix. Node-level
+            # gaps have no children, so their marker follows immediately.
+            if entry.id in gaps:
+                stack.extend(reversed(gaps[entry.id]))
+            stack.extend(reversed(entry.children))
+        lines.extend(trailing)
         return "\n".join(lines)
