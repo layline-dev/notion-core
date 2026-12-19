@@ -79,11 +79,9 @@ def _body(
     return target, json.loads(encoded, object_pairs_hook=_checks._unique_keys)
 
 
-def _page(result: object, parent: dict[str, str]) -> dict[str, Any]:
+def _page(result: object, parent: dict[str, str], token: str) -> dict[str, Any]:
     page = _responses.single(result, "page")
-    uid = page.get("id")
-    if not isinstance(uid, str) or not uid.strip():
-        raise ValueError
+    _checks.object_id(page.get("id"), "id", token)
     if "parent" in page:
         actual = page["parent"]
         (key,) = parent
@@ -92,9 +90,13 @@ def _page(result: object, parent: dict[str, str]) -> dict[str, Any]:
             not isinstance(actual, dict)
             or actual.get("type", key) != key
             or other in actual
-            or not isinstance(actual.get(key), str)
-            or UUID(actual[key]) != UUID(parent[key])
         ):
+            raise ValueError
+        # UUID alone accepts braces, URNs and misplaced dashes.
+        returned = _checks.object_id(actual.get(key), key, token)
+        if "database_id" in actual:
+            _checks.object_id(actual["database_id"], "database_id", token)
+        if UUID(returned) != UUID(parent[key]):
             raise ValueError
     return page
 
@@ -188,7 +190,7 @@ class Writer:
             if isinstance(result, _failures.Failure):
                 raise _failure(result.error)
             try:
-                return _page(result, parent)
+                return _page(result, parent, session._token)
             except (ReadError, ValueError):
                 failure = WriteError("malformed", "unknown")
         raise failure

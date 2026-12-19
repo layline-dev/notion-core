@@ -121,6 +121,9 @@ def test_options(options):
         (PARENT, []),
         (PARENT, {"x": object()}),
         (PARENT, {"x": {"a": float("nan")}}),
+        (PARENT, {"x": {"number": float("inf")}}),
+        (PARENT, {"x": {"title": [{"text": {"content": "\ud800"}}]}}),
+        (PARENT, {"x": {"nested": [{1: True, "1": False}]}}),
         (PARENT, {1: {}}),
         (PARENT, {"x": None}),
     ],
@@ -137,6 +140,8 @@ def test_invalid(notion, parent, props):
     "status,code,kind,outcome",
     [
         (429, "rate_limited", "limited", "rejected"),
+        (429, "public_api_request_blocked", "blocked", "rejected"),
+        (409, "conflict_error", "transient", "rejected"),
         (400, "rate_limited", "limited", "rejected"),
         (400, "validation_error", "invalid", "rejected"),
         (403, TOKEN, "denied", "rejected"),
@@ -200,6 +205,53 @@ def test_unknown(notion, reply):
         writer.create_page(parent=PARENT, raw_properties=PROPERTIES)
     clean(caught.value)
     assert caught.value.outcome == "unknown"
+    assert len(notion.requests) == 1
+
+
+@pytest.mark.parametrize("field", ["id", "page_id", "data_source_id"])
+@pytest.mark.parametrize(
+    "bad_id",
+    [
+        "not-a-uuid",
+        "{" + PAGE_ID + "}",
+        PAGE_ID.replace("-", "", 1),
+        "urn:uuid:" + PAGE_ID,
+    ],
+)
+def test_malformed_response_id(notion, field, bad_id):
+    key = "page_id" if field == "id" else field
+    result = page()
+    if field == "id":
+        result["id"] = bad_id
+    else:
+        result["parent"] = {key: bad_id}
+    notion.add("POST", "/v1/pages", ok(result))
+    with open_writer(token=TOKEN) as writer, pytest.raises(WriteError) as caught:
+        writer.create_page(parent={key: PAGE_ID}, raw_properties={})
+    clean(caught.value)
+    assert (caught.value.kind, caught.value.outcome) == ("malformed", "unknown")
+    assert len(notion.requests) == 1
+
+
+def test_malformed_database_id_in_data_source_parent(notion):
+    parent = {"data_source_id": DATA_SOURCE_ID}
+    returned = {**parent, "database_id": "not-a-uuid"}
+    notion.add("POST", "/v1/pages", ok({**page(), "parent": returned}))
+    with open_writer(token=TOKEN) as writer, pytest.raises(WriteError) as caught:
+        writer.create_page(parent=parent, raw_properties={})
+    assert (caught.value.kind, caught.value.outcome) == ("malformed", "unknown")
+    assert len(notion.requests) == 1
+
+
+@pytest.mark.parametrize("dashless", [True, False])
+def test_response_id_forms(notion, dashless):
+    result = {**page(), "parent": PARENT.copy()}
+    if dashless:
+        result["id"] = result["id"].replace("-", "")
+        result["parent"]["page_id"] = PAGE_ID.replace("-", "").upper()
+    notion.add("POST", "/v1/pages", ok(result))
+    with open_writer(token=TOKEN) as writer:
+        assert writer.create_page(parent=PARENT, raw_properties={}) == result
     assert len(notion.requests) == 1
 
 

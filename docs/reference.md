@@ -156,9 +156,20 @@ files: httpx's proxy variables, `SSL_CERT_FILE` and `SSL_CERT_DIR` are
 ignored, and certificates are verified against the certifi bundle httpx
 uses. `trust_env=True` lets httpx read them.
 
+## Page creation
+
+`Reader` remains read-only. The separate `notion_core.writes` module offers
+`open_writer()`, `Writer` and `WriteError`. `Writer.create_page()` sends a
+single POST and never retries it. The returned page must have an ID of 32
+hex digits, either undashed or dashed in the standard 8-4-4-4-12 form.
+If the response includes `parent`, its IDs must follow the same rules and
+its parent type and ID must match the request, ignoring ID case and dashes.
+This checks the POST response only, not a readback. A malformed response
+leaves the outcome `unknown`: the page may already exist.
+
 ## What it does not do
 
-- Write to Notion: there are no create, update, delete or upload calls.
+- Write anything other than new pages: no updates, deletes or uploads.
 - Talk to anything but `https://api.notion.com`, follow redirects, or accept
   a URL, an HTTP client or a transport.
 - Recurse through block trees, convert content, or cache.
