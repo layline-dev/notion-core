@@ -59,6 +59,12 @@ def _require(condition: bool) -> None:
         raise _responses.malformed(_INVALID)
 
 
+def _require_complete(raw: _Raw) -> None:
+    _require(raw.get("has_more", False) is False)
+    _require(raw.get("incomplete_reason") is None)
+    _require(raw.get("next_cursor") is None and raw.get("next_url") is None)
+
+
 def _timestamp(value: object) -> bool:
     if not isinstance(value, str) or "T" not in value:
         return False
@@ -71,6 +77,7 @@ def _timestamp(value: object) -> bool:
 def _anchor(
     page: _Raw, requested: str, token: str
 ) -> tuple[tuple[object, ...], set[str]]:
+    _require_complete(page)
     identity = page.get("id")
     _require(_checks.is_object_id(identity) and UUID(identity) == UUID(requested))
     _require(isinstance(page.get("properties"), dict))
@@ -137,8 +144,16 @@ def _unavailable(prop: _Raw) -> bool:
         _responses.check_request_status(current)
         more = current.get("has_more", False)
         _require(isinstance(more, bool) and current.get("next_cursor") is None)
+        _require(current.get("next_url") is None)
         if kind in _UNAVAILABLE or current.get("incomplete_reason") is not None:
             unavailable = True
+            # A placeholder may omit its payload, but present results still
+            # carry completion flags. Follow only explicit result containers.
+            value = current.get(kind)
+            if kind in ("formula", "rollup") and isinstance(value, dict):
+                pending.append(value)
+            elif kind == "array" and isinstance(value, list):
+                pending.extend(v for v in value if isinstance(v, dict))
             continue
         _require(kind in current)
         value = current[kind]
@@ -179,10 +194,7 @@ def _property_batch(batch: _Batch, key: str, kind: str) -> list[_Raw]:
     for item in items:
         _responses.check_request_status(item)
         _require(item.get("id") == key and item.get("type") == kind)
-        _require(
-            item.get("has_more", False) is False and item.get("next_cursor") is None
-        )
-        _require(item.get("incomplete_reason") is None)
+        _require_complete(item)
         _require(kind in item)
         values.append(item[kind])
     _validate_values(kind, values)
@@ -235,10 +247,7 @@ class _Node:
 
 def _node(raw: _Raw, parent: str, top: bool, seen: set[UUID], token: str) -> _Node:
     _responses.check_request_status(raw)
-    _require(
-        raw.get("incomplete_reason") is None and raw.get("has_more", False) is False
-    )
-    _require(raw.get("next_cursor") is None and raw.get("next_url") is None)
+    _require_complete(raw)
     key = raw.get("id")
     _require(_checks.is_object_id(key) and not _checks.holds_token(key, token))
     identity = UUID(key)
@@ -408,6 +417,9 @@ def read(
         or requests < 3
     ):
         raise _checks.invalid("Invalid document options.")
+    # Preserve the caller's spelling without subclass formatting or hashing.
+    if isinstance(page_id, str):
+        page_id = str.__str__(page_id)
     # Charge both anchors up front; expansion cannot spend the final read.
     assembly = _Assembly(reader, page_id, partial, depth, blocks, requests - 2)
     page = reader.get_page(page_id)

@@ -19,6 +19,13 @@ All notable changes to this project are recorded here. The format follows
 - `Writer.update_page_properties()` sends only the supplied properties in
   one PATCH, without reads or retries, and checks the returned page ID.
 
+### Fixed
+
+- Document reads reject contradictory completion metadata on pages and
+  properties and accept unhashable string subclasses as page IDs.
+- `Document.plain_text()` places body gaps at the affected block or after
+  its retained children, before the next sibling.
+
 ## [0.1.0] - 2026-12-18
 
 First release.

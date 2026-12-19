@@ -6,8 +6,69 @@ import pytest
 
 from notion_core import Document, ReadError
 from notion_core.document import Block, DocumentIssue
-from tests.fake_notion import PAGE_ID, PROVIDER_TEXT, listing, ok
-from tests.test_document_wire import BODY, PAGE, ROOT, children, node
+from tests.fake_notion import PAGE_ID, PROVIDER_TEXT, error, listing, ok
+from tests.test_document_wire import BODY, PAGE, ROOT, children, node, queue
+
+
+@pytest.mark.parametrize("reason", ["denied", "missing", "max_requests", "max_blocks"])
+def test_child_gap_position(notion, make_reader, reason):
+    parent = node(1, "table", True)
+    child = node(2, "divider", parent=parent["id"])
+    queue(notion, listing([parent, node(3, "breadcrumb")]))
+    notion.add("GET", children(parent), ok(listing([child], next_cursor="more")))
+    options = {}
+    if reason in ("denied", "missing"):
+        notion.add("GET", children(parent), error(403 if reason == "denied" else 404))
+    else:
+        options[reason] = 4 if reason == "max_requests" else 3
+    doc = make_reader().get_document(PAGE_ID, allow_partial=True, **options)
+    assert doc.issues[0] == DocumentIssue(reason, parent["id"], (0,))
+    expected = ["[table]", "[divider]", f"[gap: {reason}]", "[breadcrumb]"]
+    if options:
+        expected.append("[gap: remainder]")
+    assert doc.plain_text().splitlines() == expected
+
+
+def test_retained_subtree_before_gap(notion, make_reader):
+    parent = node(1, "column_list", True)
+    child = node(2, "column", True, parent["id"])
+    leaf = node(3, "divider", parent=child["id"])
+    sibling = node(4, "breadcrumb")
+    queue(notion, listing([parent, sibling]))
+    notion.add(
+        "GET", children(parent), ok(listing([child], next_cursor="more")), error(403)
+    )
+    notion.add("GET", children(child), ok(listing([leaf])))
+    doc = make_reader().get_document(PAGE_ID, allow_partial=True)
+    assert doc.issues == (DocumentIssue("denied", parent["id"], (0,)),)
+    assert [b.raw for b in doc.walk()] == [parent, child, leaf, sibling]
+    assert doc.plain_text().splitlines() == [
+        "[column_list]",
+        "[column]",
+        "[divider]",
+        "[gap: denied]",
+        "[breadcrumb]",
+    ]
+
+
+def test_node_gap_position(notion, make_reader):
+    blocks = [
+        node(1, "table", True),
+        node(2, "unsupported"),
+        node(3, "future", True),
+        node(4, "divider"),
+    ]
+    queue(notion, listing(blocks))
+    doc = make_reader().get_document(PAGE_ID, allow_partial=True, max_depth=1)
+    assert doc.plain_text().splitlines() == [
+        "[table]",
+        "[gap: max_depth]",
+        "[unsupported]",
+        "[gap: unsupported]",
+        "[unknown]",
+        "[gap: unknown_container]",
+        "[divider]",
+    ]
 
 
 def test_detached_body(notion, make_reader):

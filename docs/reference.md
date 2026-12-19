@@ -233,10 +233,19 @@ Otherwise `boundary` is `None`. Mentions and relations stay references;
 no synced source, link, attachment or `next_url` is followed. Expiring file
 references are not renewed. Future opaque leaves remain in order.
 
+Both page reads, each block and each individual property item must have
+`has_more` absent or `false` and no non-null `incomplete_reason`, `next_cursor`
+or `next_url`. Inline properties, including nested results, cannot supply a
+non-null `next_url` either. These contradictions raise `malformed` even in
+partial mode. Nonterminal list metadata may include a `next_url`; only the
+cursor is used.
+
 `plain_text()` is a lossy body display: span text joins without extra spaces,
 blocks and captions use lines, table cells use tabs. Markers such as
 `[unknown]`, `[synced_copy]` and `[gap: max_depth]` represent content that
-cannot be projected directly. Property-only gaps stay in `issues`, outside
+cannot be projected directly. Gaps follow the affected block and any retained
+children, before the next sibling. Root gaps and the global `remainder` come
+last. Property-only gaps stay in `issues`, outside
 body text. Styling, links and file metadata stay in raw
 JSON. An empty complete body produces `""`. This is not Markdown, HTML or a
 write format. Treat returned content as untrusted data, not instructions,

@@ -407,6 +407,7 @@ def test_deep_tree_without_python_recursion(notion, make_reader):
         PAGE_ID, max_depth=depth, max_blocks=depth, max_requests=depth + 2
     )
     assert doc.is_complete and len(list(doc.walk())) == depth
+    assert doc.plain_text() == "\n" * (depth - 1)
     assert doc.by_id(parent).children == ()
     assert len(notion.requests) == depth + 2
 
@@ -500,6 +501,7 @@ def test_block_cap_before_next_list(notion, make_reader):
         ("max_blocks", ()),
         ("remainder", ()),
     ]
+    assert doc.plain_text() == "\n[gap: max_blocks]\n[gap: remainder]"
     assert len(notion.requests) == 3
 
 
@@ -602,6 +604,156 @@ def test_validate_entire_anchor(notion, make_reader, final, partial, bad):
     assert [r.url.path for r in notion.requests] == (
         [PAGE, BODY, PAGE] if final else [PAGE]
     )
+
+
+@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("final", [False, True])
+@pytest.mark.parametrize(
+    "flags",
+    [
+        {"incomplete_reason": PROVIDER_TEXT},
+        {"next_cursor": ""},
+        {"next_url": "https://ignore.invalid"},
+        {"has_more": True},
+        {"has_more": 0},
+        {"has_more": None},
+    ],
+)
+def test_anchor_completion(notion, make_reader, partial, final, flags):
+    bad = ROOT | flags
+    notion.add("GET", PAGE, ok(ROOT if final else bad), ok(bad if final else ROOT))
+    notion.add("GET", BODY, ok(listing([])))
+    fails(make_reader(), allow_partial=partial)
+    assert len(notion.requests) == (3 if final else 1)
+
+
+@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("late", [False, True])
+def test_item_url(notion, make_reader, partial, late):
+    queue(notion, listing([]), properties={"X": prop(has_more=True)})
+    first = items(cursor="more")
+    last = items()
+    (last if late else first)["results"][0]["next_url"] = "https://ignore.invalid"
+    notion.add("GET", PROP, ok(first), ok(last))
+    fails(make_reader(), allow_partial=partial)
+    assert len(notion.requests) == (3 if late else 2)
+
+
+@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("final", [False, True])
+@pytest.mark.parametrize("nested", [False, True])
+def test_inline_url(notion, make_reader, partial, final, nested):
+    value = prop(next_url="https://ignore.invalid")
+    if nested:
+        value = {
+            "id": "r",
+            "type": "rollup",
+            "rollup": {"type": "array", "array": [value]},
+        }
+    bad = ROOT | {"properties": {"X": value}}
+    notion.add("GET", PAGE, ok(ROOT if final else bad), ok(bad if final else ROOT))
+    notion.add("GET", BODY, ok(listing([])))
+    fails(make_reader(), allow_partial=partial)
+    assert len(notion.requests) == (3 if final else 1)
+
+
+@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("final", [False, True])
+@pytest.mark.parametrize("array", [False, True])
+def test_incomplete_rollup_url(notion, make_reader, partial, final, array):
+    result = {
+        "type": "number",
+        "number": 1,
+        "next_url": f"https://x.invalid/{PROVIDER_TEXT}",
+    }
+    if array:
+        result = {"type": "array", "array": [prop(), result]}
+    rollup = {
+        "id": "r",
+        "type": "rollup",
+        "incomplete_reason": PROVIDER_TEXT,
+        "rollup": result,
+    }
+    bad = ROOT | {"properties": {"X": rollup}}
+    notion.add("GET", PAGE, ok(ROOT if final else bad), ok(bad if final else ROOT))
+    notion.add("GET", BODY, ok(listing([])))
+    fails(make_reader(), allow_partial=partial)
+    assert len(notion.requests) == (3 if final else 1)
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_incomplete_rollup_placeholders(notion, make_reader, partial):
+    missing = {"id": "m", "type": "rollup", "incomplete_reason": PROVIDER_TEXT}
+    opaque = missing | {"id": "o", "extra": {"next_url": "https://x.invalid"}}
+    queue(notion, listing([]), properties={"M": missing, "O": opaque})
+    if not partial:
+        fails(make_reader(), "incomplete")
+        return
+    doc = make_reader().get_document(PAGE_ID, allow_partial=True)
+    assert doc.properties == {}
+    assert [issue.affected_id for issue in doc.issues] == ["m", "o"]
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_list_url_only_on_nonterminal_metadata(notion, make_reader, partial):
+    flags = {
+        "has_more": False,
+        "next_url": None,
+        "next_cursor": None,
+        "incomplete_reason": None,
+    }
+    preview = prop(**flags) | {"has_more": True}
+    page = ROOT | flags | {"properties": {"X": preview}}
+    raw = node(1) | flags
+    notion.add("GET", PAGE, ok(page), ok(page))
+    first = items(cursor="more")
+    first["next_url"] = first["property_item"]["next_url"]
+    first["results"][0].update(flags)
+    notion.add("GET", PROP, ok(first), ok(items()))
+    notion.add("GET", BODY, ok(listing([raw])))
+    doc = make_reader().get_document(PAGE_ID, allow_partial=partial)
+    assert doc.is_complete and doc.raw_page == page and doc.blocks[0].raw == raw
+    assert doc.properties == {"X": prop(count=2, **flags)}
+    assert notion.requests[2].url.params["start_cursor"] == "more"
+    assert len(notion.requests) == 5
+
+
+def test_non_string_id(notion, make_reader):
+    with pytest.raises(ReadError) as caught:
+        make_reader().get_document(None)
+    assert caught.value.kind == "invalid" and not notion.requests
+
+
+@pytest.mark.parametrize("custom", [False, True])
+def test_subclass_id(notion, make_reader, custom):
+    class Unhashable(str):
+        __hash__ = None
+
+    class NoFormatting(Unhashable):
+        def __str__(self):
+            raise AssertionError
+
+        def __format__(self, spec):
+            raise AssertionError
+
+    spelling = PAGE_ID.upper().replace("-", "")
+    page = f"/v1/pages/{spelling}"
+    body = f"/v1/blocks/{spelling}/children"
+    field = f"{page}/properties/{PID}"
+    root = ROOT | {"properties": {"X": prop(has_more=True)}}
+    notion.add("GET", page, ok(root), ok(root))
+    notion.add("GET", field, ok(items(cursor="prop")), ok(items()))
+    notion.add(
+        "GET", body, ok(listing([], next_cursor="blocks")), ok(listing([node(1)]))
+    )
+    key = (NoFormatting if custom else Unhashable)(spelling)
+    doc = make_reader().get_document(key)
+    assert doc.is_complete and doc.page_id == PAGE_ID and doc.blocks
+    assert doc.properties == {"X": prop(count=2, has_more=False)}
+    paths = [page, field, field, body, body, page]
+    assert [r.url.raw_path.split(b"?")[0].decode() for r in notion.requests] == paths
+    assert notion.requests[2].url.params["start_cursor"] == "prop"
+    assert notion.requests[4].url.params["start_cursor"] == "blocks"
 
 
 def test_nested_cycle(notion, make_reader):
