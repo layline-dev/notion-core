@@ -376,6 +376,31 @@ def test_choice_error_redacted(kind, bad):
         assert caught.value.__context__ is caught.value.__cause__ is None
 
 
+@pytest.mark.parametrize("kind", ["select", "status", "multi_select"])
+@pytest.mark.parametrize("name", ["A", "private"])
+def test_unhashable_option_name(kind, name):
+    class U(str):
+        __hash__ = None
+
+        def __str__(self):
+            pytest.fail("Option lookup called overridden __str__")
+
+    schema = Schema(source(X=prop(kind, options=[{"name": "A", "id": "a"}])))
+    values = {"X": [U(name)] if kind == "multi_select" else U(name)}
+    if name == "A":
+        validate(schema, values)
+        expected = {"id": "a"}
+        assert encode(schema, values)["X"][kind] == (
+            [expected] if kind == "multi_select" else expected
+        )
+    else:
+        for operation in (validate, encode):
+            with pytest.raises(ValueError) as caught:
+                operation(schema, values)
+            assert str(caught.value) == "Expected an existing option name."
+            assert caught.value.__context__ is caught.value.__cause__ is None
+
+
 def test_partial_encode(monkeypatch):
     schema = Schema(source(X=prop("checkbox"), Y=prop("title", "t")))
 

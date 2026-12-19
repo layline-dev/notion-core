@@ -104,7 +104,7 @@ def _items(value: object) -> list[Any]:
 
 def _option(schema: Schema, name: str, value: object) -> dict[str, str]:
     if isinstance(value, str):
-        option_id = schema._option_id(name, value)
+        option_id = schema._option_id(name, str.__str__(value))
         if option_id is not None:
             return {"id": option_id}
     raise ValueError("Expected an existing option name.")
