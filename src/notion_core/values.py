@@ -1,6 +1,7 @@
 """Explicit local property conversions. No client, caching or implicit reads."""
 
 import math
+import re
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass
@@ -138,9 +139,12 @@ def _number(value: object) -> int | float | None:
     if value is None:
         return None
     if isinstance(value, Decimal):
-        if not value.is_finite() or not math.isfinite(float(value)):
+        if not value.is_finite():
             raise ValueError("Expected a finite decimal.")
-        return int(value) if value == value.to_integral_value() else float(value)
+        converted = float(value)
+        if not math.isfinite(converted) or (converted == 0 and not value.is_zero()):
+            raise ValueError("Decimal outside the supported range.")
+        return int(value) if value == value.to_integral_value() else converted
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         try:
             if math.isfinite(value):
@@ -186,6 +190,7 @@ def decode(properties: Mapping[str, Any]) -> dict[str, Any]:
             TypeError,
             ValueError,
             OverflowError,
+            OSError,
             ReadError,
             RecursionError,
         ):
@@ -199,17 +204,36 @@ def _string(value: object) -> str:
     return value
 
 
-def _endpoint(value: str, zone: str | None) -> date:
-    if len(value) == 10:
+def _endpoint(value: str, zone: ZoneInfo | None) -> date:
+    if len(value) <= 10:
+        if zone is not None:
+            raise ValueError("A named zone requires a time.")
         return date.fromisoformat(value)
     parsed = datetime.fromisoformat(value)
-    if zone and parsed.tzinfo is None:
-        return parsed.replace(tzinfo=ZoneInfo(zone))
-    return parsed
+    if zone is None:
+        return parsed
+    wall = parsed.replace(tzinfo=None)
+    matches = []
+    for fold in (0, 1):
+        candidate = wall.replace(tzinfo=zone, fold=fold)
+        local = candidate.astimezone(UTC).astimezone(zone)
+        # Gaps change the wall time; ordinary times round-trip only fold 0.
+        if local.replace(tzinfo=None) != wall or local.fold != fold:
+            continue
+        if parsed.tzinfo is None or parsed.utcoffset() == local.utcoffset():
+            matches.append(local)
+    if len(matches) != 1:
+        raise ValueError("Expected one matching local time.")
+    return matches[0]
 
 
 def _parse_date(value: dict[str, Any]) -> date | DateRange:
-    zone = value.get("time_zone")
+    key = value.get("time_zone")
+    zone = None
+    if key is not None:
+        if not re.fullmatch(r"[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+)*", _string(key)):
+            raise ValueError("Invalid zone key.")
+        zone = ZoneInfo(key)
     start = _endpoint(value["start"], zone)
     if value.get("end") is None:
         return start
@@ -244,16 +268,45 @@ def _decode(prop: dict[str, Any]) -> object:
             return "".join(_string(item["plain_text"]) for item in value)
         if kind == "multi_select":
             return [_string(item["name"]) for item in value]
+        if kind == "people" and any(
+            not isinstance(item, dict)
+            or item.get("object", "user") != "user"
+            or item.get("type") == "group"
+            for item in value
+        ):
+            raise ValueError("Only users can be represented by people IDs.")
         ids = [item["id"] for item in value]
         if not all(is_object_id(key) for key in ids):
             raise ValueError("Invalid page or user ID.")
         return ids
+    if kind == "boolean" and value is None:
+        return None
     if kind in ("checkbox", "boolean"):
         if not isinstance(value, bool):
             raise ValueError("Expected a boolean.")
         return value
     if kind in ("formula", "rollup"):
         return _decode(value)
+    if kind in ("created_by", "last_edited_by"):
+        user_id = value["id"]
+        if not is_object_id(user_id):
+            raise ValueError("Invalid audit user ID.")
+        return user_id
+    if kind in ("created_time", "last_edited_time"):
+        stamp = datetime.fromisoformat(_string(value))
+        if stamp.tzinfo is None or "T" not in value:
+            raise ValueError("Expected an audit timestamp with offset.")
+        return stamp
+    if kind == "unique_id":
+        number = value["number"]
+        prefix = value.get("prefix")
+        if prefix is not None:
+            _string(prefix)
+        if number is None:
+            return None
+        if type(number) is not int:
+            raise ValueError("Expected a unique ID number.")
+        return f"{prefix}-{number}" if prefix else number
     if value is None:
         return None
     if kind == "number":
@@ -262,17 +315,8 @@ def _decode(prop: dict[str, Any]) -> object:
         return _string(value)
     if kind in ("select", "status"):
         return _string(value["name"])
-    if kind in ("created_by", "last_edited_by"):
-        return _string(value["id"])
-    if kind in ("created_time", "last_edited_time"):
-        return datetime.fromisoformat(value)
     if kind == "date":
         if not isinstance(value, dict):
             raise ValueError("Expected a date object.")
         return _parse_date(value)
-    if kind == "unique_id":
-        number = value["number"]
-        if type(number) is not int:
-            raise ValueError("Expected a unique ID number.")
-        return f"{value['prefix']}-{number}" if value.get("prefix") else number
     return deepcopy(value)

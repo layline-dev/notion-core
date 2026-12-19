@@ -54,6 +54,128 @@ def test_decode_parity(kind, raw, expected):
     assert decode({"X": wire(kind, raw)}) == {"X": expected}
 
 
+@pytest.mark.parametrize(
+    "entry",
+    [
+        wire("formula", wire("boolean", None)),
+        wire("unique_id", {"prefix": "X", "number": None}),
+    ],
+)
+def test_nullable_results(entry):
+    result = decode(
+        {
+            "X": entry,
+            "Flag": wire("formula", wire("boolean", False)),
+            "ID": wire("unique_id", {"prefix": None, "number": 0}),
+        }
+    )
+    assert result["X"] is None and result["Flag"] is False
+    assert type(result["ID"]) is int and result["ID"] == 0
+
+
+def assert_rejected(entry):
+    with pytest.raises(ValueError) as caught:
+        decode({"private-name": entry})
+    assert str(caught.value) == "Malformed or potentially incomplete page properties."
+    assert caught.value.__context__ is caught.value.__cause__ is None
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        wire("checkbox", None),
+        wire("formula", wire("boolean", 0)),
+        wire("unique_id", {}),
+        wire("unique_id", None),
+        wire("unique_id", {"number": True}),
+        wire("unique_id", {"number": 0, "prefix": False}),
+        wire("unique_id", {"number": None, "prefix": ["private"]}),
+        wire("created_by", {"id": "private"}),
+        wire("last_edited_by", None),
+        wire("created_time", "2026-01-01"),
+        wire("last_edited_time", "2026-01-01T12:00:00"),
+        wire("created_time", None),
+        wire("people", [{"type": "group", "id": PAGE_ID}]),
+        wire("date", {"start": "2026-01-01", "time_zone": "UTC"}),
+        wire("date", {"start": "2026-01-01T12:00:00", "time_zone": ""}),
+    ],
+)
+def test_invalid_results_and_audit(entry):
+    assert_rejected(entry)
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_people_groups_remain_raw(mixed):
+    user = {"object": "user", "id": PAGE_ID}
+    group = {"object": "group", "id": "1" * 32}
+    entry = wire("people", [user, group] if mixed else [group])
+    assert_rejected(entry)
+    assert entry["people"][-1] == {"object": "group", "id": "1" * 32}
+    assert single("people", decode({"X": wire("people", [user])})["X"]) == [user]
+
+
+@pytest.mark.parametrize(
+    "zone",
+    [
+        "",
+        False,
+        [],
+        "Not/AZone",
+        "../UTC",
+        "/UTC",
+        "UTC\x00",
+        pytest.param("x" * 5000, id="long"),
+    ],
+)
+def test_bad_zone_even_with_offset(zone):
+    assert_rejected(wire("date", {"start": TIME.isoformat(), "time_zone": zone}))
+
+
+@pytest.mark.parametrize("endpoint", ["start", "end"])
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "2025-03-09T02:30:00",
+        "2025-03-09T02:30:00-05:00",
+        "2025-11-02T01:30:00",
+        "2025-07-01T12:00:00-05:00",
+        "2025-06-01",
+        "20250601",
+    ],
+)
+def test_bad_zoned_endpoint(endpoint, bad):
+    raw = {
+        "start": "2025-01-01T12:00:00",
+        "end": "2025-12-01T12:00:00",
+        "time_zone": "America/New_York",
+    }
+    raw[endpoint] = bad
+    assert_rejected(wire("date", raw))
+
+
+@pytest.mark.parametrize("zone", [None, "Asia/Kathmandu"])
+def test_non_hour_offset(zone):
+    start = "2026-01-01T09:00:00+05:45"
+    raw = {"start": start, "time_zone": zone}
+    assert decode({"X": wire("date", raw)})["X"].isoformat() == start
+
+
+def test_named_zone_fold_order():
+    first = "2025-11-02T01:45:00-04:00"
+    last = "2025-11-02T01:15:00-05:00"
+    raw = {"start": first, "end": last, "time_zone": "America/New_York"}
+    span = decode({"X": wire("date", raw)})["X"]
+    assert (span.start.fold, span.end.fold) == (0, 1)
+    assert single("date", span) == {"start": first, "end": last}
+    assert_rejected(wire("date", raw | {"start": last, "end": first}))
+
+
+def test_decimal_underflow():
+    with pytest.raises(ValueError):
+        single("number", Decimal("-1e-500"))
+    assert single("number", Decimal("0e-500")) == 0
+
+
 def test_raw_fallback():
     props = {"X": wire("future", {"nested": []}, id="p")}
     result = decode(props)

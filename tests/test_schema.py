@@ -13,10 +13,17 @@ def prop(kind, key="p", **config):
     return {"id": key, "type": kind, kind: config}
 
 
-@pytest.mark.parametrize("version", ["2025-09-03", "2026-12-01"])
-def test_schema_wire(make_reader, notion, version):
+# Vary synthetic properties independently of any revision-specific API behavior.
+@pytest.mark.parametrize(
+    "version,field",
+    [
+        ("2025-09-03", prop("number", format="percent")),
+        ("2026-12-01", prop("select", options=[{"name": "Open", "id": "o"}])),
+    ],
+)
+def test_schema_wire(make_reader, notion, version, field):
     path = f"/v1/data_sources/{DATA_SOURCE_ID}"
-    body = source(Name=prop("title", "title"))
+    body = source(Name=prop("title", "title"), Extra=field)
     body["id"] = DATA_SOURCE_ID.replace("-", "").upper()
     notion.add("GET", path, ok(body))
     schema = make_reader(notion_version=version).get_schema(source_id=DATA_SOURCE_ID)

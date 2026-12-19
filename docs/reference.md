@@ -194,7 +194,9 @@ failed readback; never automatically replay the PATCH.
 ## Schema snapshots
 
 `reader.get_schema(source_id)` calls `get_data_source` with the configured
-revision (tested with `2025-09-03` and `2026-12-01`). It keeps the reader's
+revision. Offline tests pair `2025-09-03` and `2026-12-01` headers with
+synthetic snapshots; they do not establish differences between live API
+revisions. The method keeps the reader's
 retry, completion and error rules. It also checks the returned source UUID
 (case and standard dashes do not matter) and property definitions. A mismatch
 or malformed snapshot raises a redacted `ReadError` of kind `malformed`.
@@ -251,6 +253,10 @@ mapping is not a valid writer update. No automatic schema lookup or refresh.
 | multi_select | Existing option names | `None` or empty collection → `[]` |
 | people, relation | User or page UUID strings | `None` or empty collection → `[]` |
 
+For status, null may reset the property to its default rather than leave it
+empty. Omit the property to keep its current value. Nonzero decimals that
+would convert to zero are rejected rather than silently written as zero.
+
 Aware range endpoints are ordered by UTC instant, including during a repeated
 hour. Encoding preserves each endpoint's original offset. Naive datetimes
 are compared as wall times.
@@ -260,10 +266,21 @@ sets are sorted. Read-only, file and unknown properties cannot be encoded.
 
 `decode(page["properties"])` returns a separate name-to-value dict. Keep the
 original for annotations, links, metadata and exact JSON. Text becomes plain
-text, choices become names, people and relations become IDs. Dates and audit
-timestamps become Python dates/datetimes or ranges; named zones on naive
-times require local zoneinfo data. Audit users become IDs, unique IDs become
-numbers or prefixed strings, and formulas and rollups expose their results
+text and choices become names. People and relations become user and page
+IDs respectively. Encoding people always emits users, so decoding rejects
+an entire people list if it contains a group, even alongside users. Use the
+untouched raw property for groups.
+
+Dates become Python dates, datetimes or ranges. A named `time_zone` requires
+local zoneinfo data and a time on each endpoint. Both endpoints must round
+trip through UTC. Skipped times are invalid; repeated times require an
+explicit offset that selects one occurrence. Any supplied offset must agree
+with the zone. Without a zone, explicit offsets stand on their own.
+
+Audit users require UUIDs and audit timestamps require an offset. Unique IDs
+become numbers or prefixed strings. A null unique ID number or null formula
+boolean becomes `None`, distinct from zero or `False`. A missing number or
+null checkbox is invalid. Formulas and rollups expose their results
 (including nested array values). Files and unknown types return copies of
 the type-specific raw value. This is not a lossless round trip.
 

@@ -85,6 +85,7 @@ plain = values.decode(updated["properties"])
 ```
 
 `encode` checks supplied names and values; omitted properties stay omitted.
+For status, `None` sends null, which may reset the status to its default.
 Use `values.validate(schema, changes_to_check)` for a check alone. Neither
 conversion reads from Notion. Keep the raw page: decoding flattens formatting
 and refuses potentially truncated previews. A decoding failure after a write
@@ -235,10 +236,14 @@ in the [reference](https://github.com/layline-dev/notion-core/blob/main/docs/ref
 ## Compatibility and versioning
 
 Python 3.11 to 3.14, notion-client 3.1 and later 3.x, httpx 0.28.1 and later
-0.x. The public API is `open_reader`, `Reader` (as a type), `ReadError` and
-`__version__` at the package root, plus `open_writer`, `Writer` (as a type)
-and `WriteError` in `notion_core.writes`. Modules starting with `_` are
-internal. Before 1.0 a minor
+0.x. The public API includes:
+
+- `open_reader`, `Reader` (as a type), `ReadError`, `Schema` and `__version__`
+  at the package root;
+- `validate`, `encode`, `decode` and `DateRange` in `notion_core.values`;
+- `open_writer`, `Writer` (as a type) and `WriteError` in `notion_core.writes`.
+
+Modules starting with `_` are internal. Before 1.0 a minor
 release may change it, with a `DeprecationWarning` for one minor release
 where possible
 ([changelog](https://github.com/layline-dev/notion-core/blob/main/CHANGELOG.md)).
