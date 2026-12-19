@@ -13,13 +13,14 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
 from types import TracebackType
-from typing import Any
+from typing import Any, cast
 
 import httpx
 from notion_client import Client
 
-from notion_core import _checks, _failures, _responses
+from notion_core import _checks, _document, _failures, _responses
 from notion_core._errors import ReadError
+from notion_core.document import Document
 from notion_core.schema import Schema
 
 logger = logging.getLogger("notion_core")
@@ -90,6 +91,9 @@ def _discarding_logger() -> logging.Logger:
 
 def _setup_failed(name: str) -> ReadError:
     return ReadError("fatal", f"Setting up the Notion client failed ({name}).")
+
+
+_Batch = tuple[dict[str, Any], list[dict[str, Any]]]
 
 
 class Reader:
@@ -241,6 +245,21 @@ class Reader:
         response = self._send(partial(self._sdk.pages.retrieve, page_id))
         return _responses.single(response, "page")
 
+    def get_document(
+        self,
+        page_id: str,
+        *,
+        allow_partial: bool = False,
+        max_depth: int = 32,
+        max_blocks: int = 5000,
+        max_requests: int = 200,
+    ) -> Document:
+        """Read a detached page snapshot. Partial reads expose explicit gaps."""
+        self._ensure_open()
+        return _document.read(
+            self, page_id, allow_partial, max_depth, max_blocks, max_requests
+        )
+
     def query_pages(
         self,
         data_source_id: str,
@@ -268,7 +287,7 @@ class Reader:
         # Data source queries return pages, and can also return data sources
         # (notion-client 3.1 `DataSourcesEndpoint.query`: "a list of Pages
         # and/or Data Sources"). Those are skipped; any other type is malformed.
-        return self._paginate(fetch, "page", skip="data_source")
+        return self._items(self._batches(fetch, "page", skip="data_source"))
 
     def iter_block_children(
         self, block_id: str, *, page_size: int = 100
@@ -282,12 +301,15 @@ class Reader:
         block_id = _checks.object_id(block_id, "block_id", self._token)
         page_size = _checks.page_size(page_size)
 
+        return self._items(self._child_batches(block_id, page_size))
+
+    def _child_batches(self, block_id: str, page_size: int = 100) -> Iterator[_Batch]:
         def fetch(cursor: str | None) -> object:
             return self._sdk.blocks.children.list(
                 block_id, page_size=page_size, **_cursor(cursor)
             )
 
-        return self._paginate(fetch, "block")
+        return self._batches(fetch, "block")
 
     def iter_property_items(
         self, page_id: str, property_id: str
@@ -304,46 +326,50 @@ class Reader:
         page_id = _checks.object_id(page_id, "page_id", self._token)
         property_id = _checks.property_id(property_id, self._token)
 
+        return self._items(self._property_batches(page_id, property_id, single=True))
+
+    def _property_batches(
+        self, page_id: str, property_id: str, *, single: bool = False
+    ) -> Iterator[_Batch]:
         def fetch(cursor: str | None) -> object:
             return self._sdk.pages.properties.retrieve(
                 page_id, property_id, **_cursor(cursor)
             )
 
-        return self._paginate(fetch, "property_item", single=True)
+        return self._batches(fetch, "property_item", single=single)
 
     def _ensure_open(self) -> None:
         if self._closed:
             raise ReadError("closed", "The Notion reader is closed.")
 
-    def _paginate(
+    def _items(self, batches: Iterator[_Batch]) -> Iterator[dict[str, Any]]:
+        for _, items in batches:
+            for item in items:
+                yield item
+                # A caller may have closed the reader while holding this item.
+                self._ensure_open()
+
+    def _batches(
         self,
         fetch: Callable[[str | None], object],
         item_type: str,
         *,
         skip: str | None = None,
         single: bool = False,
-    ) -> Iterator[dict[str, Any]]:
-        # Each batch is checked in full before its first item is yielded.
-        # `single`: the first answer may be one `item_type` object, not a list.
+    ) -> Iterator[_Batch]:
+        # One advance per logical request, even for an empty results array.
         seen: set[str] = set()
         cursor: str | None = None
-        first = True
         while True:
             response = self._send(partial(fetch, cursor))
-            if first and single and _responses.is_object(response, item_type):
+            if cursor is None and single and _responses.is_object(response, item_type):
                 _responses.check_request_status(response)
-                yield response
-                self._ensure_open()
+                yield response, [response]
                 return
-            first = False
             items, cursor = _responses.batch(
                 response, item_type, seen, self._token, skip=skip
             )
-            for item in items:
-                yield item
-                # The caller may have closed the reader while holding this
-                # item; the next advance must not carry on.
-                self._ensure_open()
+            yield cast(dict[str, Any], response), items
             if cursor is None:
                 return
 

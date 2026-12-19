@@ -8,6 +8,8 @@ All notable changes to this project are recorded here. The format follows
 
 ### Added
 
+- `Reader.get_document()` returns a detached `Document` with completed page
+  properties, ordered native blocks and explicit gaps on opt-in partial reads.
 - `Reader.get_schema()` and offline `Schema` snapshots with property
   lookup and structural diffs. `notion_core.values` validates, encodes and
   decodes properties locally without changing raw reads or writes.

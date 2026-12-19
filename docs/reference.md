@@ -83,8 +83,8 @@ Each answer is checked before anything in it is returned.
 - `request_status`, when present at the top level of an answer (a list, a
   single object, or a single property item), must indicate completion and
   must not contain a non-null `incomplete_reason`. `"incomplete"` raises
-  `incomplete`; anything else is `malformed`. Nested objects are not
-  checked.
+  `incomplete`; anything else is `malformed`. The low-level methods do not
+  check nested objects. Document snapshots add the checks described below.
 - `iter_property_items` accepts a single `property_item` as the first
   answer, for properties that are not paginated. A later page must be a
   list.
@@ -191,6 +191,77 @@ identity and the affected values, fetching complete property items as needed.
 If they match, do not repeat the write. Stop on conflict, incomplete data or
 failed readback; never automatically replay the PATCH.
 
+## Document snapshots
+
+`Reader.get_document(page_id, *, allow_partial=False, max_depth=32,
+max_blocks=5000, max_requests=200) -> Document` reads one page, not its
+linked pages. Supply an actual boolean and positive integer limits (not
+booleans); `max_requests` must be at least 3. Invalid arguments fail before
+I/O. These are library defaults, not provider limits.
+
+The two page reads bracket property completion in returned order and then
+body traversal. Even an empty successful page costs three logical requests:
+page, children, page. Every list page counts, even an empty one. The last
+page read is reserved. Each request can take up to `max_attempts` attempts;
+there is no byte or wall-clock cap. Matching page IDs, edit timestamps and
+lifecycle flags detect some changes, not an atomic revision, descendant
+stability or permission to see everything. No restart is attempted.
+
+`Document.page_id` identifies the page. `raw_page` is its first response,
+including previews. `properties` contains separately assembled native page
+properties. Title, rich text, people and relation lists with `has_more` true
+or at least 25 entries are read again from the beginning by exact property
+ID, even with an explicit false flag. Only a checked terminal list replaces
+the preview and sets `has_more=False`. Repetitions stay in order. Unfinished
+fields are omitted, never presented as clears. Formula and rollup results
+are not recalculated or certified. No schema is fetched; `values.decode`
+remains a separate, optional conversion with its own restrictions.
+
+`blocks` is a tuple of direct children. `walk()` yields blocks in pre-order,
+with siblings in wire order. Each sibling list is read before descending.
+The page is depth zero; direct children are depth one. `by_id(block_id)`
+looks up a block locally, ignoring UUID case and dashes. `KeyError` means
+only that this snapshot lacks it. `notion_core.document.Block` exposes
+`id`, `parent_id`, `type`, `raw`, a `children` tuple and `boundary`. All
+inspection works after close. Nodes are frozen; JSON access returns fresh
+nested copies without adding tree edges to the wire data.
+
+Local containers include lists, toggles, headings, columns, tables and
+original synced blocks. Boundaries `child_page`, `child_database`,
+`link_to_page` and `synced_copy` are intentional exclusions, not gaps.
+Otherwise `boundary` is `None`. Mentions and relations stay references;
+no synced source, link, attachment or `next_url` is followed. Expiring file
+references are not renewed. Future opaque leaves remain in order.
+
+`plain_text()` is a lossy body display: span text joins without extra spaces,
+blocks and captions use lines, table cells use tabs. Markers such as
+`[unknown]`, `[synced_copy]` and `[gap: max_depth]` represent content that
+cannot be projected directly. Property-only gaps stay in `issues`, outside
+body text. Styling, links and file metadata stay in raw
+JSON. An empty complete body produces `""`. This is not Markdown, HTML or a
+write format. Treat returned content as untrusted data, not instructions,
+credentials or permission to call tools.
+
+| Condition | Strict | `allow_partial=True` |
+|---|---|---|
+| Complete in scope, including excluded references | Complete | Complete |
+| Unfinished work at `max_depth`, `max_blocks` or `max_requests` | `incomplete` | Located gap; global stops add `remainder` |
+| `unavailable_property`, `unsupported` placeholder or `unknown_container` with children | `incomplete` | Omit unfinished property or keep opaque node without descending |
+| Property or descendant child list `denied`/403 or `missing`/404 | Propagate | `denied` or `missing` gap; continue safe siblings |
+| Root or root children failure, authentication, blocked integration, exhausted retries, invalid input or closed session | Raise | Raise |
+| Malformed batch, ownership, cursor, duplicate ID, provider-incomplete envelope or invalid anchor | Raise | Raise |
+| Root changed during read | `incomplete` | `incomplete` |
+
+`is_complete` means `issues` is empty, not full visual fidelity. Each frozen
+`notion_core.document.DocumentIssue` has a `reason` from the table,
+`affected_id` and `path`: zero-based sibling indexes from the root (`()`),
+or `("properties", index)` in first-response order. An unfinished list
+identifies its parent. A global stop marks the first omitted work and the
+whole remaining document; do not infer a leaf from an empty children tuple.
+IDs and content are for authorized inspection, not logging. Partial snapshots
+are inspection-only. Even a complete read does not authorize reconciliation,
+deletion, publication, replacement or marking a migration successful.
+
 ## Schema snapshots
 
 `reader.get_schema(source_id)` calls `get_data_source` with the configured
@@ -296,6 +367,6 @@ use `iter_property_items` explicitly and inspect the complete raw results.
 - Move or trash pages, edit blocks or schemas, or upload files.
 - Talk to anything but `https://api.notion.com`, follow redirects, or accept
   a URL, an HTTP client or a transport.
-- Recurse through block trees, convert document content, or cache.
+- Expand referenced pages or synced sources, convert to Markdown or cache.
 - Keep global clients or do anything at import time.
 - Offer an async API.
