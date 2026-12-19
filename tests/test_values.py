@@ -1,5 +1,6 @@
 from datetime import date, datetime
 from decimal import Decimal
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -165,6 +166,48 @@ def test_wire_parity(kind, value, expected):
 def test_invalid(kind, value):
     with pytest.raises(ValueError):
         single(kind, value)
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_repeated_hour(reverse):
+    zone = ZoneInfo("America/New_York")
+    first = datetime(2025, 11, 2, 1, 45, tzinfo=zone, fold=0)
+    second = datetime(2025, 11, 2, 1, 15, tzinfo=zone, fold=1)
+    if reverse:
+        with pytest.raises(ValueError, match="ends before"):
+            single("date", DateRange(second, first))
+    else:
+        assert single("date", DateRange(first, second)) == {
+            "start": "2025-11-02T01:45:00-04:00",
+            "end": "2025-11-02T01:15:00-05:00",
+        }
+
+
+def test_naive_range():
+    start = datetime(2025, 11, 2, 1, 15)
+    end = start.replace(minute=45)
+    assert single("date", DateRange(start, end)) == {
+        "start": start.isoformat(),
+        "end": end.isoformat(),
+    }
+
+
+def test_partial_encode(monkeypatch):
+    schema = Schema(source(X=prop("checkbox"), Y=prop("title", "t")))
+
+    def no_full_copy(self):
+        pytest.fail("Accessed all properties for a partial update")
+
+    monkeypatch.setattr(Schema, "properties", property(no_full_copy))
+    assert encode(schema, {"X": False}) == {"X": {"checkbox": False}}
+
+
+def test_unknown_name_redacted():
+    with pytest.raises(ValueError) as caught:
+        encode(Schema(source()), {"private-name": "private-value"})
+    assert "private" not in repr(caught.value)
+    assert caught.value.__context__ is None
+    assert caught.value.__cause__ is None
 
 
 def test_supplied_only():

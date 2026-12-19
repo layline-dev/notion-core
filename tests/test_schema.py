@@ -79,7 +79,8 @@ def test_diff():
     )
     body["id"] = DATA_SOURCE_ID.replace("-", "").upper()
     assert old.diff(old) == ()
-    changes = old.diff(Schema(body))
+    newer = Schema(body)
+    changes = old.diff(newer)
     assert [
         (c.kind, c.before and c.before.name, c.after and c.after.name) for c in changes
     ] == [
@@ -90,8 +91,34 @@ def test_diff():
         ("removed", "Replace", None),
         ("added", None, "Replace"),
     ]
-    changes[3].before.options.clear()
-    assert old.by_id("c").options
+    option_change = changes[3]
+    assert option_change.before and option_change.after
+    option_change.before.options[0]["name"] = "Edited"
+    option_change.after.options[0].clear()
+    assert old.by_id("c").options[0]["name"] == "Blue"
+    assert newer.by_id("c").options[0]["name"] == "Red"
+
+
+def choices(value, *, reverse=False, reorder_keys=False):
+    nested = {"items": [{"flag": value}], "other": None}
+    if reorder_keys:
+        nested = dict(reversed(nested.items()))
+    options = [{"id": "a", "name": "A", "extra": nested}, {"id": "b", "name": "B"}]
+    if reverse:
+        options.reverse()
+    return Schema(source(Tag=prop("select", options=options, extra=nested)))
+
+
+@pytest.mark.parametrize("flag,number", [(True, 1), (False, 0)])
+def test_nested_json_types(flag, number):
+    changes = choices(flag).diff(choices(number))
+    assert [c.kind for c in changes] == ["options", "config"]
+
+
+def test_json_order():
+    old = choices(True)
+    assert old.diff(choices(True, reorder_keys=True)) == ()
+    assert [c.kind for c in old.diff(choices(True, reverse=True))] == ["options"]
 
 
 def test_no_cross_source_pairing():
@@ -139,6 +166,7 @@ def test_snapshot():
     schema = Schema(body)
     options.clear()
     schema.raw["properties"].clear()
+    schema.properties["State"].groups[0]["option_ids"].clear()
     state = schema.by_id("%3A")
     assert schema.by_name("State") == state
     assert state.groups == groups

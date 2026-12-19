@@ -4,7 +4,7 @@ import math
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -35,11 +35,14 @@ def encode(schema: Schema, values: Mapping[str, object]) -> dict[str, dict[str, 
     if not isinstance(values, Mapping):
         raise ValueError("Expected a mapping of property names to values.")
     result = {}
-    properties = schema.properties
     for name, value in values.items():
-        if not isinstance(name, str) or name not in properties:
+        try:
+            prop = schema.by_name(name) if isinstance(name, str) else None
+        except KeyError:
+            # Raise outside the handler: KeyError carries the supplied name.
+            prop = None
+        if prop is None:
             raise ValueError("Unknown property name.")
-        prop = properties[name]
         result[name] = {prop.type: _encode(prop, value)}
     return result
 
@@ -161,13 +164,14 @@ def _date(value: object) -> dict[str, str | None] | None:
         or isinstance(start, datetime) != isinstance(end, datetime)
     ):
         raise ValueError("Expected two dates or two datetimes.")
-    if (
-        isinstance(start, datetime)
-        and isinstance(end, datetime)
-        and (start.utcoffset() is None) != (end.utcoffset() is None)
-    ):
-        raise ValueError("Inconsistent timezone awareness.")
-    if start > end:
+    first, last = start, end
+    if isinstance(start, datetime) and isinstance(end, datetime):
+        if (start.utcoffset() is None) != (end.utcoffset() is None):
+            raise ValueError("Inconsistent timezone awareness.")
+        if start.utcoffset() is not None:
+            # Comparing datetimes with the same tzinfo ignores the DST fold.
+            first, last = start.astimezone(UTC), end.astimezone(UTC)
+    if first > last:
         raise ValueError("Date range ends before it starts.")
     return {"start": start.isoformat(), "end": end.isoformat()}
 

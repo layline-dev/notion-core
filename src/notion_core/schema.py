@@ -185,9 +185,9 @@ class Schema:
             if before.type != after.type:
                 changes.append(Change("type", before, after))
                 continue
-            if before.options != after.options:
+            if not _same_json(before.options, after.options):
                 changes.append(Change("options", before, after))
-            if _settings(before) != _settings(after):
+            if not _same_json(_settings(before), _settings(after)):
                 changes.append(Change("config", before, after))
         for key, prop in newer._ids.items():
             if not same or key not in self._ids:
@@ -200,6 +200,19 @@ class Change:
     kind: str
     before: Property | None
     after: Property | None
+
+
+def _same_json(left: object, right: object) -> bool:
+    """JSON objects are unordered; arrays are ordered and booleans aren't numbers."""
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(
+            _same_json(left[key], right[key]) for key in left
+        )
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(
+            _same_json(a, b) for a, b in zip(left, right, strict=True)
+        )
+    return isinstance(left, bool) == isinstance(right, bool) and left == right
 
 
 def _settings(prop: Property) -> dict[str, Any]:

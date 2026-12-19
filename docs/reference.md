@@ -205,6 +205,8 @@ definition needs a unique property ID, a type and its configuration object;
 a supplied name must match the key. Options need unambiguous IDs and names.
 Invalid local input raises `ValueError`. This checks structure, not every
 provider-specific configuration rule or whether permissions hide properties.
+Status group membership is not verified: the snapshot preserves group option
+IDs without checking that they refer to existing options or cover each once.
 
 - `source_id` preserves the returned spelling. `raw` includes source metadata;
   `properties` maps names to detached `notion_core.schema.Property` objects.
@@ -224,7 +226,9 @@ provider-specific configuration rule or whether permissions hide properties.
   definitions are `removed` or `added`, even across sources with identical
   names. A `renamed` record can accompany `type`; for unchanged types,
   `options` compares the ordered option definitions, and `config` includes
-  groups and other property metadata. Source-level metadata is not compared.
+  groups and other property metadata. Object key order does not matter;
+  array order does, and booleans are distinct from numbers even in nested
+  metadata. Source-level metadata is not compared.
   The diff describes the snapshots; it neither plans nor applies migrations.
 
 ## Property values
@@ -246,6 +250,10 @@ mapping is not a valid writer update. No automatic schema lookup or refresh.
 | select, status | Existing option name, encoded by ID to avoid creating options | `None` → null, subject to server rules |
 | multi_select | Existing option names | `None` or empty collection → `[]` |
 | people, relation | User or page UUID strings | `None` or empty collection → `[]` |
+
+Aware range endpoints are ordered by UTC instant, including during a repeated
+hour. Encoding preserves each endpoint's original offset. Naive datetimes
+are compared as wall times.
 
 Collections are lists, tuples, sets or frozensets of at most 100 items;
 sets are sorted. Read-only, file and unknown properties cannot be encoded.
