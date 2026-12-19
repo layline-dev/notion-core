@@ -11,6 +11,8 @@ All notable changes to this project are recorded here. The format follows
 - `notion_core.writes`: `open_writer()` and `Writer.create_page()` for a
   single page creation without retries. `WriteError.outcome` distinguishes
   unsent requests, rejections and writes that may have succeeded.
+- `Writer.update_page_properties()` sends only the supplied properties in
+  one PATCH, without reads or retries, and checks the returned page ID.
 
 ## [0.1.0] - 2026-12-18
 

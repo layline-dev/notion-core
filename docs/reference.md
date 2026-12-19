@@ -167,9 +167,33 @@ its parent type and ID must match the request, ignoring ID case and dashes.
 This checks the POST response only, not a readback. A malformed response
 leaves the outcome `unknown`: the page may already exist.
 
+## Page property updates
+
+`Writer.update_page_properties(page_id, *, raw_properties)` requires update
+access. It calls the SDK's `pages.update` once: `PATCH /v1/pages/{page_id}`
+with only `properties`. There is no read, redirect or retry. Both writer
+methods share the same pacing interval.
+
+Use the ID format above and a nonempty mapping from nonblank names or IDs
+to raw Notion property objects. Invalid IDs, mapping shapes and JSON encoding
+failures raise `WriteError` (`invalid`, `not_sent`) before HTTP. The writer
+snapshots the changes before pacing. It does not check the schema, convert
+native values or merge lists. Omitted properties stay out of the request;
+explicit clears such as `{"date": null}` and `{"rich_text": []}` are sent.
+
+The result is the raw page dictionary. Its ID must be valid and match the
+requested UUID ignoring case and dashes. A malformed, incomplete or mismatched
+success, transport failure or 5xx leaves the outcome `unknown`. Check outcome
+before kind, even for `limited`. Respect `retry_after` when supplied.
+
+After an unknown update, use a separate `Reader.get_page(page_id)` and verify
+identity and the affected values, fetching complete property items as needed.
+If they match, do not repeat the write. Stop on conflict, incomplete data or
+failed readback; never automatically replay the PATCH.
+
 ## What it does not do
 
-- Write anything other than new pages: no updates, deletes or uploads.
+- Move or trash pages, edit blocks or schemas, or upload files.
 - Talk to anything but `https://api.notion.com`, follow redirects, or accept
   a URL, an HTTP client or a transport.
 - Recurse through block trees, convert content, or cache.
