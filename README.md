@@ -9,8 +9,8 @@ pagination and completion markers, opt-in retries with backoff, request
 pacing, and one exception type with a stable `kind`. It returns Notion's
 JSON as plain dicts, with no model layer of its own.
 
-Use notion-client directly if you need writes, async, or endpoints this
-library does not cover.
+A separate writer creates pages without retries. Use notion-client directly
+for other writes, async, or endpoints this library does not cover.
 
 ## Install
 
@@ -18,7 +18,7 @@ library does not cover.
 pip install notion-core
 ```
 
-The integration behind your token needs read access only.
+For the reader, the integration behind your token needs read access only.
 
 ## Quick start
 
@@ -65,7 +65,55 @@ the last attempt), the items of earlier batches have already been yielded.
 If you need all or nothing, collect the items first and act on them only
 when the iterator has finished.
 
-## Handling errors
+## Creating a page
+
+The separate `notion_core.writes` module requires insert access to the
+parent. Each valid call makes one POST. There is no schema lookup, redirect
+or automatic retry. The result is the raw page dictionary.
+
+```python
+import os
+
+from notion_core.writes import open_writer
+
+with open_writer(token=os.environ["NOTION_TOKEN"]) as writer:
+    created = writer.create_page(
+        parent={"page_id": os.environ["NOTION_PAGE_ID"]},
+        raw_properties={"title": {"title": [{"text": {"content": "Notes"}}]}},
+    )
+```
+
+For a data source with a title property named `Name`, use this call instead:
+
+```python
+with open_writer(token=os.environ["NOTION_TOKEN"]) as writer:
+    created = writer.create_page(
+        parent={"data_source_id": os.environ["NOTION_DATA_SOURCE_ID"]},
+        raw_properties={"Name": {"title": [{"text": {"content": "Notes"}}]}},
+    )
+```
+
+Supply exactly one parent ID and a mapping of property names or IDs to
+Notion property objects. The writer checks shape and JSON encoding, not
+schema compatibility. `notion_version` (default `2025-09-03`),
+`timeout_seconds` and `min_interval_seconds` work as for the reader.
+Environment proxies are disabled. Use one writer per thread; `close()` is
+idempotent.
+
+Catch `WriteError` from `notion_core.writes` and check `outcome` first:
+
+- `not_sent`: the call failed locally, before sending.
+- `rejected`: Notion refused the request. For `kind == "limited"`, defer
+  work and respect `retry_after` (seconds, if supplied).
+- `unknown`: the page may exist. Reconcile before any further create, even
+  for `transient` or `limited` failures. This includes lost responses,
+  5xx errors and unusable success responses. A `cleanup` failure does not
+  undo an earlier success; never replay a create because closing failed.
+
+`status` and `code` carry the HTTP status and a documented error code when
+available, otherwise `None`. Errors omit provider messages and property data.
+
+## Handling read errors
 
 Ordinary read failures raise `ReadError`. Its `kind` says what happened:
 
@@ -142,7 +190,9 @@ in the [reference](https://github.com/layline-dev/notion-core/blob/main/docs/ref
 
 Python 3.11 to 3.14, notion-client 3.1 and later 3.x, httpx 0.28.1 and later
 0.x. The public API is `open_reader`, `Reader` (as a type), `ReadError` and
-`__version__`; modules starting with `_` are internal. Before 1.0 a minor
+`__version__` at the package root, plus `open_writer`, `Writer` (as a type)
+and `WriteError` in `notion_core.writes`. Modules starting with `_` are
+internal. Before 1.0 a minor
 release may change it, with a `DeprecationWarning` for one minor release
 where possible
 ([changelog](https://github.com/layline-dev/notion-core/blob/main/CHANGELOG.md)).

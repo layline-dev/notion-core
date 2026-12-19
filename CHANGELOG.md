@@ -6,6 +6,12 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `notion_core.writes`: `open_writer()` and `Writer.create_page()` for a
+  single page creation without retries. `WriteError.outcome` distinguishes
+  unsent requests, rejections and writes that may have succeeded.
+
 ## [0.1.0] - 2026-12-18
 
 First release.
