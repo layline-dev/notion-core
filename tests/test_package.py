@@ -9,6 +9,7 @@ def test_public_names() -> None:
     assert sorted(notion_core.__all__) == [
         "ReadError",
         "Reader",
+        "Schema",
         "__version__",
         "open_reader",
     ]

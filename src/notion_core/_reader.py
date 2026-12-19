@@ -20,6 +20,7 @@ from notion_client import Client
 
 from notion_core import _checks, _failures, _responses
 from notion_core._errors import ReadError
+from notion_core.schema import Schema
 
 logger = logging.getLogger("notion_core")
 
@@ -220,6 +221,18 @@ class Reader:
         )
         response = self._send(partial(self._sdk.data_sources.retrieve, data_source_id))
         return _responses.single(response, "data_source")
+
+    def get_schema(self, source_id: str) -> Schema:
+        """Fetch and check a data source snapshot, without caching it."""
+        source = self.get_data_source(source_id)
+        try:
+            schema = Schema(source)
+        except (ValueError, RecursionError):
+            pass
+        else:
+            if schema._matches(source_id):
+                return schema
+        raise _responses.malformed("Invalid or mismatched data source schema.")
 
     def get_page(self, page_id: str) -> dict[str, Any]:
         """The page object, as Notion's JSON."""

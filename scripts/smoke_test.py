@@ -38,7 +38,7 @@ from unittest import mock  # noqa: E402
 import httpx  # noqa: E402
 
 import notion_core  # noqa: E402
-from notion_core import _reader  # noqa: E402
+from notion_core import _reader, values  # noqa: E402
 from notion_core.writes import WriteError, Writer, open_writer  # noqa: E402
 
 location = Path(notion_core.__file__).resolve()
@@ -77,6 +77,34 @@ except notion_core.ReadError as error:
 else:
     raise AssertionError("a closed reader answered")
 
+source = {
+    "object": "data_source",
+    "id": "0" * 32,
+    "properties": {"Due": {"id": "d", "type": "date", "date": {}}},
+}
+seen.clear()
+
+
+def retrieve(request: httpx.Request) -> httpx.Response:
+    seen.append(request)
+    return httpx.Response(200, json=source)
+
+
+runtime = _reader._Runtime(transport=httpx.MockTransport(retrieve))
+with (
+    mock.patch.object(_reader, "_runtime", lambda: runtime),
+    notion_core.open_reader(token=TOKEN) as reader,
+):
+    schema = reader.get_schema(source["id"])
+
+assert schema.diff(notion_core.Schema(source)) == ()
+assert schema.by_id("d").name == "Due"
+values.validate(schema, {"Due": None})
+changes = values.encode(schema, {"Due": None})
+assert changes == {"Due": {"date": None}}
+assert values.decode({"Due": {"type": "date", "date": None}}) == {"Due": None}
+(request,) = seen
+assert request.url.path == "/v1/data_sources/" + "0" * 32
 seen.clear()
 parent = {"data_source_id": "0" * 32}
 page = {"object": "page", "id": "1" * 32, "parent": parent}
@@ -94,7 +122,6 @@ with (
 ):
     assert isinstance(writer, Writer)
     assert writer.create_page(parent=parent, raw_properties={}) == page
-    changes = {"Due": {"date": None}}
     assert writer.update_page_properties("1" * 32, raw_properties=changes) == page
 
 try:

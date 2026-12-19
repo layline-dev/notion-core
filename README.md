@@ -6,8 +6,8 @@ It wraps the community-maintained
 [notion-client](https://github.com/ramnes/notion-sdk-py) SDK and adds what a
 reliable read needs: automatic pagination, checks on response types,
 pagination and completion markers, opt-in retries with backoff, request
-pacing, and one exception type with a stable `kind`. It returns Notion's
-JSON as plain dicts, with no model layer of its own.
+pacing, and one exception type with a stable `kind`. Raw methods return
+Notion's JSON as plain dicts. Schema inspection and conversion are opt-in.
 
 A separate writer creates pages and updates page properties without retries.
 Use notion-client directly for other writes, async, or endpoints this
@@ -65,6 +65,31 @@ a later batch fails (a malformed or incomplete answer, or a rate limit after
 the last attempt), the items of earlier batches have already been yielded.
 If you need all or nothing, collect the items first and act on them only
 when the iterator has finished.
+
+## Working with property values
+
+Fetch a snapshot once, or build `Schema(saved_data_source)` offline. For a
+source with a checkbox and a date, the following prepares a partial update:
+
+```python
+from notion_core import Schema, values
+
+schema = reader.get_schema(source_id)
+previous = Schema(saved_data_source)
+changes = previous.diff(schema)
+checkboxes = schema.by_type("checkbox")
+raw = values.encode(schema, {"Done": False, "Due": None})
+# Only an explicit writer call sends the update:
+updated = writer.update_page_properties(page_id, raw_properties=raw)
+plain = values.decode(updated["properties"])
+```
+
+`encode` checks supplied names and values; omitted properties stay omitted.
+For status, `None` sends null, which may reset the status to its default.
+Use `values.validate(schema, changes_to_check)` for a check alone. Neither
+conversion reads from Notion. Keep the raw page: decoding flattens formatting
+and refuses potentially truncated previews. A decoding failure after a write
+is not a reason to repeat it. See the [property reference](docs/reference.md#property-values).
 
 ## Creating a page
 
@@ -172,6 +197,7 @@ documented error code, such as `object_not_found`, or `None`) and
 |---|---|
 | `get_database(database_id)` | The database object |
 | `get_data_source(data_source_id)` | The data source object, with its property schema |
+| `get_schema(source_id)` | A checked `Schema` snapshot of one data source |
 | `get_page(page_id)` | The page object |
 | `query_pages(data_source_id, *, filter=None, sorts=None)` | An iterator over the matching pages. `filter` and `sorts` are copied when you call it |
 | `iter_block_children(block_id, *, page_size=100)` | An iterator over the direct children of a block or page. It does not recurse |
@@ -210,10 +236,14 @@ in the [reference](https://github.com/layline-dev/notion-core/blob/main/docs/ref
 ## Compatibility and versioning
 
 Python 3.11 to 3.14, notion-client 3.1 and later 3.x, httpx 0.28.1 and later
-0.x. The public API is `open_reader`, `Reader` (as a type), `ReadError` and
-`__version__` at the package root, plus `open_writer`, `Writer` (as a type)
-and `WriteError` in `notion_core.writes`. Modules starting with `_` are
-internal. Before 1.0 a minor
+0.x. The public API includes:
+
+- `open_reader`, `Reader` (as a type), `ReadError`, `Schema` and `__version__`
+  at the package root;
+- `validate`, `encode`, `decode` and `DateRange` in `notion_core.values`;
+- `open_writer`, `Writer` (as a type) and `WriteError` in `notion_core.writes`.
+
+Modules starting with `_` are internal. Before 1.0 a minor
 release may change it, with a `DeprecationWarning` for one minor release
 where possible
 ([changelog](https://github.com/layline-dev/notion-core/blob/main/CHANGELOG.md)).

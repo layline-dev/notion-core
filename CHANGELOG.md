@@ -8,6 +8,9 @@ All notable changes to this project are recorded here. The format follows
 
 ### Added
 
+- `Reader.get_schema()` and offline `Schema` snapshots with property
+  lookup and structural diffs. `notion_core.values` validates, encodes and
+  decodes properties locally without changing raw reads or writes.
 - `notion_core.writes`: `open_writer()` and `Writer.create_page()` for a
   single page creation without retries. `WriteError.outcome` distinguishes
   unsent requests, rejections and writes that may have succeeded.
