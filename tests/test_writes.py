@@ -43,7 +43,15 @@ def test_public_surface() -> None:
     assert sorted(writes.__all__) == ["WriteError", "Writer", "open_writer"]
     assert not any(hasattr(notion_core, name) for name in writes.__all__)
     assert not hasattr(notion_core.Reader, "create_page")
-    assert {n for n in dir(Writer) if not n.startswith("_")} == {"close", "create_page"}
+    assert not hasattr(notion_core.Reader, "update_page_properties")
+    assert {n for n in dir(Writer) if not n.startswith("_")} == {
+        "close",
+        "create_page",
+        "update_page_properties",
+    }
+    update = inspect.signature(Writer.update_page_properties).parameters
+    assert list(update) == ["self", "page_id", "raw_properties"]
+    assert update["raw_properties"].kind == inspect.Parameter.KEYWORD_ONLY
     for factory in (open_writer, Writer):
         assert set(inspect.signature(factory).parameters) == {
             "token",
@@ -151,11 +159,12 @@ def test_invalid(notion, parent, props):
         (307, None, "fatal", "unknown"),
     ],
 )
-def test_rejection(notion, clock, caplog, status, code, kind, outcome):
+@pytest.mark.parametrize("method", ["POST", "PATCH"])
+def test_rejection(notion, clock, caplog, status, code, kind, outcome, method):
     caplog.set_level(logging.DEBUG)
     notion.add(
-        "POST",
-        "/v1/pages",
+        method,
+        "/v1/pages" if method == "POST" else f"/v1/pages/{PAGE_ID}",
         error(
             status,
             code,
@@ -163,8 +172,12 @@ def test_rejection(notion, clock, caplog, status, code, kind, outcome):
         ),
     )
     with open_writer(token=TOKEN) as writer, pytest.raises(WriteError) as caught:
-        writer.create_page(parent=PARENT, raw_properties=PROPERTIES)
+        if method == "POST":
+            writer.create_page(parent=PARENT, raw_properties=PROPERTIES)
+        else:
+            writer.update_page_properties(PAGE_ID, raw_properties=PROPERTIES)
     exc = caught.value
+    assert "creation" not in str(exc)
     clean(exc)
     assert (exc.status, exc.kind, exc.outcome) == (status, kind, outcome)
     assert exc.code == (None if code == TOKEN else code)
@@ -253,6 +266,98 @@ def test_response_id_forms(notion, dashless):
     with open_writer(token=TOKEN) as writer:
         assert writer.create_page(parent=PARENT, raw_properties={}) == result
     assert len(notion.requests) == 1
+
+
+@pytest.mark.parametrize("version", ["2025-09-03", "2026-12-01"])
+def test_update_wire(notion, version):
+    target = PAGE_ID.replace("-", "").upper()
+    changes = {
+        "Due": {"date": None},
+        "Notes": {"rich_text": []},
+        "Tags": {"multi_select": [{"name": "Z"}, {"name": "A"}]},
+        "Done": {"checkbox": False},
+    }
+    result = {**page(), "id": PAGE_ID, "extra": True}
+    notion.add("PATCH", f"/v1/pages/{target}", ok(result))
+    with open_writer(token=TOKEN, notion_version=version) as writer:
+        assert writer.update_page_properties(target, raw_properties=changes) == result
+    with pytest.raises(WriteError) as caught:
+        writer.update_page_properties(target, raw_properties=changes)
+    assert (caught.value.kind, caught.value.outcome) == ("closed", "not_sent")
+    (request,) = notion.requests
+    assert request.method == "PATCH"
+    assert str(request.url) == f"https://api.notion.com/v1/pages/{target}"
+    assert request.headers["Notion-Version"] == version
+    assert request.headers["Authorization"] == f"Bearer {TOKEN}"
+    assert notion.body(0) == {"properties": changes}
+
+
+@pytest.mark.parametrize(
+    "target,changes",
+    [
+        (None, PROPERTIES),
+        (TOKEN, PROPERTIES),
+        (PAGE_ID + "/x", PROPERTIES),
+        ("{" + PAGE_ID + "}", PROPERTIES),
+        (PAGE_ID, {}),
+        (PAGE_ID, []),
+        (PAGE_ID, {" ": {}}),
+        (PAGE_ID, {1: {}}),
+        (PAGE_ID, {"x": None}),
+        (PAGE_ID, {"x": {"value": object()}}),
+        (PAGE_ID, {"x": {"n": float("nan")}}),
+        (PAGE_ID, {"x": {"text": "\ud800"}}),
+        (PAGE_ID, {"x": {1: True, "1": False}}),
+    ],
+)
+def test_update_invalid(notion, target, changes):
+    with open_writer(token=TOKEN) as writer, pytest.raises(WriteError) as caught:
+        writer.update_page_properties(target, raw_properties=changes)
+    clean(caught.value)
+    assert (caught.value.kind, caught.value.outcome) == ("invalid", "not_sent")
+    assert not notion.requests
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        httpx.ReadTimeout(TOKEN),
+        httpx.WriteError(PROVIDER_TEXT),
+        httpx.Response(200, content=TOKEN),
+        ok(None),
+        ok({"object": "page"}),
+        ok({"object": "block", "id": PAGE_ID}),
+        ok({"object": "page", "id": PAGE_ID, "request_status": {"type": "incomplete"}}),
+        *(
+            ok({"object": "page", "id": uid})
+            for uid in (
+                None,
+                1,
+                DATA_SOURCE_ID,
+                "{" + PAGE_ID + "}",
+                "urn:uuid:" + PAGE_ID,
+                PAGE_ID.replace("-", "", 1),
+            )
+        ),
+    ],
+)
+def test_update_unknown(notion, reply):
+    notion.add("PATCH", f"/v1/pages/{PAGE_ID}", reply)
+    with open_writer(token=TOKEN) as writer, pytest.raises(WriteError) as caught:
+        writer.update_page_properties(PAGE_ID, raw_properties=PROPERTIES)
+    clean(caught.value)
+    assert caught.value.outcome == "unknown"
+    assert len(notion.requests) == 1
+
+
+def test_update_paced_after_create(notion, clock):
+    notion.add("POST", "/v1/pages", ok(page()))
+    notion.add("PATCH", f"/v1/pages/{PAGE_ID}", ok({"object": "page", "id": PAGE_ID}))
+    with open_writer(token=TOKEN, min_interval_seconds=1) as writer:
+        writer.create_page(parent=PARENT, raw_properties={})
+        writer.update_page_properties(PAGE_ID, raw_properties=PROPERTIES)
+    assert clock.sleeps == [1]
+    assert len(notion.requests) == 2
 
 
 def fail(*args: Any, **kwargs: Any) -> Never:

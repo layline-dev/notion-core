@@ -1,4 +1,4 @@
-"""Synchronous page creation. A create is never replayed."""
+"""Synchronous page writes. A write is never replayed."""
 
 import contextlib
 import json
@@ -16,7 +16,7 @@ _Outcome = Literal["not_sent", "rejected", "unknown"]
 
 
 class WriteError(Exception):
-    """A write failed. Check outcome before kind: unknown may mean created."""
+    """Check outcome before kind: an unknown write may have succeeded."""
 
     def __init__(
         self,
@@ -37,7 +37,7 @@ class WriteError(Exception):
     def __str__(self) -> str:
         if self.kind == "cleanup":
             return "Closing the writer failed. Do not repeat prior writes."
-        return f"Notion page creation: {self.outcome} ({self.kind})."
+        return f"Notion write: {self.outcome} ({self.kind})."
 
 
 def _failure(error: ReadError) -> WriteError:
@@ -57,16 +57,20 @@ def _failure(error: ReadError) -> WriteError:
     )
 
 
-def _body(
-    parent: Mapping[str, str], properties: Mapping[str, Any], token: str
-) -> tuple[dict[str, str], dict[str, Any]]:
-    if not isinstance(parent, Mapping) or not isinstance(properties, Mapping):
+def _parent(parent: Mapping[str, str], token: str) -> dict[str, str]:
+    if not isinstance(parent, Mapping):
         raise ValueError
     target = dict(parent)
     (key,) = target
     if key not in ("page_id", "data_source_id"):
         raise ValueError
     _checks.object_id(target[key], key, token)
+    return target
+
+
+def _properties(properties: Mapping[str, Any]) -> dict[str, Any]:
+    if not isinstance(properties, Mapping):
+        raise ValueError
     values = dict(properties)
     if not all(
         isinstance(k, str) and k.strip() and isinstance(v, Mapping)
@@ -76,12 +80,20 @@ def _body(
     # Snapshot before pacing. Reject encoding failures and colliding keys
     # here, not inside the SDK where delivery could be ambiguous.
     encoded = json.dumps(values, ensure_ascii=False, allow_nan=False).encode()
-    return target, json.loads(encoded, object_pairs_hook=_checks._unique_keys)
+    snapshot: dict[str, Any] = json.loads(
+        encoded, object_pairs_hook=_checks._unique_keys
+    )
+    return snapshot
 
 
-def _page(result: object, parent: dict[str, str], token: str) -> dict[str, Any]:
+def _page(result: object, target: dict[str, str] | str, token: str) -> dict[str, Any]:
     page = _responses.single(result, "page")
-    _checks.object_id(page.get("id"), "id", token)
+    returned_id = _checks.object_id(page.get("id"), "id", token)
+    if isinstance(target, str):
+        if UUID(returned_id) != UUID(target):
+            raise ValueError
+        return page
+    parent = target
     if "parent" in page:
         actual = page["parent"]
         (key,) = parent
@@ -102,7 +114,7 @@ def _page(result: object, parent: dict[str, str], token: str) -> dict[str, Any]:
 
 
 class Writer:
-    """One page-creation session per thread. Use open_writer() to create it."""
+    """One writer session per thread. Use open_writer() to create it."""
 
     def __init__(
         self,
@@ -164,25 +176,47 @@ class Writer:
         session = self._session
         self._ensure_open()
         try:
-            target, properties = _body(parent, raw_properties, session._token)
+            target = _parent(parent, session._token)
+            properties = _properties(raw_properties)
         except Exception:
             failure = WriteError("invalid", "not_sent")
         else:
-            return self._create(target, properties)
+            return self._write(target, properties)
         # Raise outside handlers: exception context can contain caller data.
         raise failure
 
-    def _create(
-        self, parent: dict[str, str], properties: dict[str, Any]
+    def update_page_properties(
+        self, page_id: str, *, raw_properties: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """PATCH only the supplied properties once and return the raw page."""
+        self._ensure_open()
+        try:
+            target = _checks.object_id(page_id, "page_id", self._session._token)
+            properties = _properties(raw_properties)
+            if not properties:
+                raise ValueError
+        except Exception:
+            failure = WriteError("invalid", "not_sent")
+        else:
+            return self._write(target, properties)
+        raise failure
+
+    def _write(
+        self, target: dict[str, str] | str, properties: dict[str, Any]
     ) -> dict[str, Any]:
         session = self._session
+
+        def send() -> object:
+            pages = session._sdk.pages
+            if isinstance(target, str):
+                return pages.update(page_id=target, properties=properties)
+            return pages.create(parent=target, properties=properties)
+
         outcome: _Outcome = "not_sent"
         try:
             session._pace()
             outcome = "unknown"
-            result = session._attempt(
-                lambda: session._sdk.pages.create(parent=parent, properties=properties)
-            )
+            result = session._attempt(send)
         except Exception:
             # A clock failure after sending cannot establish non-delivery.
             failure = WriteError("fatal", outcome)
@@ -190,7 +224,7 @@ class Writer:
             if isinstance(result, _failures.Failure):
                 raise _failure(result.error)
             try:
-                return _page(result, parent, session._token)
+                return _page(result, target, session._token)
             except (ReadError, ValueError):
                 failure = WriteError("malformed", "unknown")
         raise failure

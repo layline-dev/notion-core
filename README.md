@@ -9,8 +9,9 @@ pagination and completion markers, opt-in retries with backoff, request
 pacing, and one exception type with a stable `kind`. It returns Notion's
 JSON as plain dicts, with no model layer of its own.
 
-A separate writer creates pages without retries. Use notion-client directly
-for other writes, async, or endpoints this library does not cover.
+A separate writer creates pages and updates page properties without retries.
+Use notion-client directly for other writes, async, or endpoints this
+library does not cover.
 
 ## Install
 
@@ -100,15 +101,35 @@ schema compatibility. `notion_version` (default `2025-09-03`),
 Environment proxies are disabled. Use one writer per thread; `close()` is
 idempotent.
 
+## Updating page properties
+
+With update access, supply only the properties to change:
+
+```python
+with open_writer(token=os.environ["NOTION_TOKEN"]) as writer:
+    updated = writer.update_page_properties(
+        os.environ["NOTION_PAGE_ID"],
+        raw_properties={"Done": {"checkbox": True}, "Due": {"date": None}},
+    )
+```
+
+This sends one PATCH and returns the raw page dictionary. An empty change
+mapping is invalid. Omitted properties are untouched, `None` above clears
+`Due`, and lists are sent as supplied, not merged. There are no hidden
+reads, redirects or retries.
+
+## Write failures
+
 Catch `WriteError` from `notion_core.writes` and check `outcome` first:
 
 - `not_sent`: the call failed locally, before sending.
 - `rejected`: Notion refused the request. For `kind == "limited"`, defer
   work and respect `retry_after` (seconds, if supplied).
-- `unknown`: the page may exist. Reconcile before any further create, even
-  for `transient` or `limited` failures. This includes lost responses,
-  5xx errors and unusable success responses. A `cleanup` failure does not
-  undo an earlier success; never replay a create because closing failed.
+- `unknown`: the write may have succeeded, even for `transient` or `limited`
+  failures. Reconcile before another create. For updates, read the page
+  separately with a reader and compare the affected properties. Stop if the
+  result conflicts or is incomplete. Never automatically replay a write,
+  including after a `cleanup` failure.
 
 `status` and `code` carry the HTTP status and a documented error code when
 available, otherwise `None`. Errors omit provider messages and property data.

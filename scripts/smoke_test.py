@@ -94,6 +94,8 @@ with (
 ):
     assert isinstance(writer, Writer)
     assert writer.create_page(parent=parent, raw_properties={}) == page
+    changes = {"Due": {"date": None}}
+    assert writer.update_page_properties("1" * 32, raw_properties=changes) == page
 
 try:
     writer.create_page(parent=parent, raw_properties={})
@@ -101,7 +103,10 @@ except WriteError as failure:
     assert failure.outcome == "not_sent"
 else:
     raise AssertionError("a closed writer answered")
-(request,) = seen
+request, patch = seen
+assert patch.method == "PATCH"
+assert str(patch.url) == "https://api.notion.com/v1/pages/" + "1" * 32
+assert json.loads(patch.content) == {"properties": changes}
 assert (
     request.method == "POST" and str(request.url) == "https://api.notion.com/v1/pages"
 )
