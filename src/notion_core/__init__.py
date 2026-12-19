@@ -1,7 +1,8 @@
-"""A read-only, synchronous Notion reader built on the notion-client Python SDK.
+"""Synchronous Notion reads and page creation using the notion-client Python SDK.
 
-Everything public is listed in `__all__`. Modules whose names start with `_`
-are internal and may change in any release.
+The package root exports the read-only API and version. Page creation is
+available separately in `notion_core.writes`. Modules whose names start
+with `_` are internal and may change in any release.
 """
 
 from notion_core._errors import ReadError

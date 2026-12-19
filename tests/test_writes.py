@@ -1,0 +1,302 @@
+"""Exercise the real SDK against the socket-guarded fake."""
+
+import inspect
+import logging
+from typing import Any, Never
+
+import httpx
+import pytest
+
+import notion_core
+from notion_core import _reader, writes
+from notion_core.writes import WriteError, Writer, open_writer
+from tests.fake_notion import (
+    DATA_SOURCE_ID,
+    PAGE_ID,
+    PROVIDER_TEXT,
+    TOKEN,
+    FakeClock,
+    FakeNotion,
+    error,
+    ok,
+    page,
+)
+
+PARENT = {"page_id": PAGE_ID}
+PROPERTIES = {"title": {"title": [{"text": {"content": "private title"}}]}}
+
+
+@pytest.fixture(autouse=True)
+def wire(notion: FakeNotion, clock: FakeClock, monkeypatch: pytest.MonkeyPatch) -> None:
+    runtime = clock.runtime(httpx.MockTransport(notion.handler))
+    monkeypatch.setattr(_reader, "_runtime", lambda: runtime)
+
+
+def clean(exc: WriteError) -> None:
+    assert exc.__context__ is exc.__cause__ is None
+    text = f"{exc} {exc!r} {vars(exc)}"
+    for value in (TOKEN, PROVIDER_TEXT, "https://", "private title"):
+        assert value not in text
+
+
+def test_public_surface() -> None:
+    assert sorted(writes.__all__) == ["WriteError", "Writer", "open_writer"]
+    assert not any(hasattr(notion_core, name) for name in writes.__all__)
+    assert not hasattr(notion_core.Reader, "create_page")
+    assert {n for n in dir(Writer) if not n.startswith("_")} == {"close", "create_page"}
+    for factory in (open_writer, Writer):
+        assert set(inspect.signature(factory).parameters) == {
+            "token",
+            "notion_version",
+            "timeout_seconds",
+            "min_interval_seconds",
+        }
+    params = inspect.signature(Writer.create_page).parameters
+    assert list(params) == ["self", "parent", "raw_properties"]
+    assert all(
+        params[k].kind == inspect.Parameter.KEYWORD_ONLY for k in list(params)[1:]
+    )
+
+
+@pytest.mark.parametrize(
+    "key,uid,options",
+    [
+        ("page_id", PAGE_ID, {}),
+        ("data_source_id", DATA_SOURCE_ID, {"notion_version": "2026-12-01"}),
+    ],
+)
+def test_create(notion, clock, key, uid, options):
+    parent = {key: uid.replace("-", "").upper()}
+    result = {**page(), "parent": {"type": key, key: uid}, "extra": True}
+    notion.add("POST", "/v1/pages", ok(result, status=201), ok(page()))
+    with open_writer(
+        token=TOKEN, timeout_seconds=2, min_interval_seconds=0.5, **options
+    ) as writer:
+        assert isinstance(writer, Writer) and TOKEN not in repr(writer)
+        assert not notion.requests
+        assert writer.create_page(parent=parent, raw_properties=PROPERTIES) == result
+        assert len(notion.requests) == 1
+        assert writer.create_page(parent=parent, raw_properties={}) == page()
+    assert clock.sleeps == [0.5]
+    first, second = notion.requests
+    assert str(first.url) == "https://api.notion.com/v1/pages"
+    assert first.headers["Authorization"] == f"Bearer {TOKEN}"
+    assert first.headers["Notion-Version"] == options.get(
+        "notion_version", "2025-09-03"
+    )
+    assert set(second.extensions["timeout"].values()) == {2}
+    assert notion.body(0) == {"parent": parent, "properties": PROPERTIES}
+    assert notion.body(1)["properties"] == {}
+    writer.close()
+    with pytest.raises(WriteError) as caught:
+        writer.create_page(parent=parent, raw_properties={})
+    assert (caught.value.kind, caught.value.outcome) == ("closed", "not_sent")
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        dict(token=""),
+        dict(notion_version="bad"),
+        dict(timeout_seconds=0),
+        dict(min_interval_seconds=86401),
+    ],
+)
+def test_options(options):
+    with pytest.raises(WriteError) as caught:
+        open_writer(**{"token": TOKEN, **options})
+    clean(caught.value)
+    assert (caught.value.kind, caught.value.outcome) == ("invalid", "not_sent")
+
+
+@pytest.mark.parametrize(
+    "parent,props",
+    [
+        (None, {}),
+        ({}, {}),
+        ({"database_id": PAGE_ID}, {}),
+        ({**PARENT, "data_source_id": DATA_SOURCE_ID}, {}),
+        ({**PARENT, "auth": TOKEN}, {}),
+        ({"page_id": TOKEN}, {}),
+        (PARENT, []),
+        (PARENT, {"x": object()}),
+        (PARENT, {"x": {"a": float("nan")}}),
+        (PARENT, {"x": {"number": float("inf")}}),
+        (PARENT, {"x": {"title": [{"text": {"content": "\ud800"}}]}}),
+        (PARENT, {"x": {"nested": [{1: True, "1": False}]}}),
+        (PARENT, {1: {}}),
+        (PARENT, {"x": None}),
+    ],
+)
+def test_invalid(notion, parent, props):
+    with open_writer(token=TOKEN) as writer, pytest.raises(WriteError) as caught:
+        writer.create_page(parent=parent, raw_properties=props)
+    clean(caught.value)
+    assert (caught.value.kind, caught.value.outcome) == ("invalid", "not_sent")
+    assert not notion.requests
+
+
+@pytest.mark.parametrize(
+    "status,code,kind,outcome",
+    [
+        (429, "rate_limited", "limited", "rejected"),
+        (429, "public_api_request_blocked", "blocked", "rejected"),
+        (409, "conflict_error", "transient", "rejected"),
+        (400, "rate_limited", "limited", "rejected"),
+        (400, "validation_error", "invalid", "rejected"),
+        (403, TOKEN, "denied", "rejected"),
+        (503, "service_unavailable", "transient", "unknown"),
+        (529, "rate_limited", "limited", "unknown"),
+        (408, None, "fatal", "unknown"),
+        (307, None, "fatal", "unknown"),
+    ],
+)
+def test_rejection(notion, clock, caplog, status, code, kind, outcome):
+    caplog.set_level(logging.DEBUG)
+    notion.add(
+        "POST",
+        "/v1/pages",
+        error(
+            status,
+            code,
+            headers={"Retry-After": "12", "Location": "https://example.invalid"},
+        ),
+    )
+    with open_writer(token=TOKEN) as writer, pytest.raises(WriteError) as caught:
+        writer.create_page(parent=PARENT, raw_properties=PROPERTIES)
+    exc = caught.value
+    clean(exc)
+    assert (exc.status, exc.kind, exc.outcome) == (status, kind, outcome)
+    assert exc.code == (None if code == TOKEN else code)
+    assert exc.retry_after == 12
+    assert len(notion.requests) == 1 and not clock.sleeps
+    assert not any(x in caplog.text for x in (TOKEN, PROVIDER_TEXT, "private title"))
+    assert not any(r.name.startswith("notion_core.sdk") for r in caplog.records)
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        httpx.ReadTimeout(TOKEN),
+        httpx.WriteError(PROVIDER_TEXT),
+        RuntimeError(TOKEN),
+        httpx.Response(200, content=TOKEN),
+        ok(None),
+        ok({"object": "page"}),
+        *(ok({**page(), "id": v}) for v in (None, 1, "", "  ")),
+        ok({**page(), "object": "block"}),
+        ok({**page(), "request_status": {"type": "incomplete"}}),
+        *(
+            ok({**page(), "parent": v})
+            for v in (
+                None,
+                {},
+                {"page_id": DATA_SOURCE_ID},
+                {"data_source_id": PAGE_ID},
+                {**PARENT, "type": "workspace"},
+                {**PARENT, "data_source_id": DATA_SOURCE_ID},
+            )
+        ),
+    ],
+)
+def test_unknown(notion, reply):
+    notion.add("POST", "/v1/pages", reply)
+    with open_writer(token=TOKEN) as writer, pytest.raises(WriteError) as caught:
+        writer.create_page(parent=PARENT, raw_properties=PROPERTIES)
+    clean(caught.value)
+    assert caught.value.outcome == "unknown"
+    assert len(notion.requests) == 1
+
+
+@pytest.mark.parametrize("field", ["id", "page_id", "data_source_id"])
+@pytest.mark.parametrize(
+    "bad_id",
+    [
+        "not-a-uuid",
+        "{" + PAGE_ID + "}",
+        PAGE_ID.replace("-", "", 1),
+        "urn:uuid:" + PAGE_ID,
+    ],
+)
+def test_malformed_response_id(notion, field, bad_id):
+    key = "page_id" if field == "id" else field
+    result = page()
+    if field == "id":
+        result["id"] = bad_id
+    else:
+        result["parent"] = {key: bad_id}
+    notion.add("POST", "/v1/pages", ok(result))
+    with open_writer(token=TOKEN) as writer, pytest.raises(WriteError) as caught:
+        writer.create_page(parent={key: PAGE_ID}, raw_properties={})
+    clean(caught.value)
+    assert (caught.value.kind, caught.value.outcome) == ("malformed", "unknown")
+    assert len(notion.requests) == 1
+
+
+def test_malformed_database_id_in_data_source_parent(notion):
+    parent = {"data_source_id": DATA_SOURCE_ID}
+    returned = {**parent, "database_id": "not-a-uuid"}
+    notion.add("POST", "/v1/pages", ok({**page(), "parent": returned}))
+    with open_writer(token=TOKEN) as writer, pytest.raises(WriteError) as caught:
+        writer.create_page(parent=parent, raw_properties={})
+    assert (caught.value.kind, caught.value.outcome) == ("malformed", "unknown")
+    assert len(notion.requests) == 1
+
+
+@pytest.mark.parametrize("dashless", [True, False])
+def test_response_id_forms(notion, dashless):
+    result = {**page(), "parent": PARENT.copy()}
+    if dashless:
+        result["id"] = result["id"].replace("-", "")
+        result["parent"]["page_id"] = PAGE_ID.replace("-", "").upper()
+    notion.add("POST", "/v1/pages", ok(result))
+    with open_writer(token=TOKEN) as writer:
+        assert writer.create_page(parent=PARENT, raw_properties={}) == result
+    assert len(notion.requests) == 1
+
+
+def fail(*args: Any, **kwargs: Any) -> Never:
+    raise RuntimeError(TOKEN)
+
+
+@pytest.mark.parametrize("after_send", [False, True])
+def test_clock_failure(notion, monkeypatch, after_send):
+    # Fail either in pacing or recording the completion of the POST.
+    runtime = _reader._Runtime(
+        transport=httpx.MockTransport(notion.handler), monotonic=fail
+    )
+    monkeypatch.setattr(_reader, "_runtime", lambda: runtime)
+    notion.add("POST", "/v1/pages", ok(page()))
+    with open_writer(token=TOKEN, min_interval_seconds=1) as writer:
+        if not after_send:
+            monkeypatch.setattr(_reader.Reader, "_pace", fail)
+        with pytest.raises(WriteError) as caught:
+            writer.create_page(parent=PARENT, raw_properties={})
+    clean(caught.value)
+    assert caught.value.outcome == ("unknown" if after_send else "not_sent")
+    assert len(notion.requests) == int(after_send)
+
+
+def test_setup_failure(monkeypatch):
+    closed = []
+    monkeypatch.setattr(httpx.Client, "close", lambda client: closed.append(client))
+    monkeypatch.setattr(_reader, "Client", fail)
+    with pytest.raises(WriteError) as caught:
+        open_writer(token=TOKEN)
+    clean(caught.value)
+    assert caught.value.outcome == "not_sent"
+    (client,) = closed
+    assert not client.trust_env and not client.follow_redirects
+
+
+@pytest.mark.parametrize("success", [True, False])
+def test_close_failure(notion, monkeypatch, success):
+    notion.add("POST", "/v1/pages", ok(page()) if success else httpx.ReadTimeout(TOKEN))
+    monkeypatch.setattr(_reader.Client, "close", fail)
+    with pytest.raises(WriteError) as caught, open_writer(token=TOKEN) as writer:
+        assert writer.create_page(parent=PARENT, raw_properties={}) == page()
+    clean(caught.value)
+    assert caught.value.outcome == "unknown"
+    assert caught.value.kind == ("cleanup" if success else "transient")
+    writer.close()
+    assert len(notion.requests) == 1

@@ -39,6 +39,7 @@ import httpx  # noqa: E402
 
 import notion_core  # noqa: E402
 from notion_core import _reader  # noqa: E402
+from notion_core.writes import WriteError, Writer, open_writer  # noqa: E402
 
 location = Path(notion_core.__file__).resolve()
 assert "site-packages" in location.parts, f"imported from the source tree: {location}"
@@ -75,6 +76,36 @@ except notion_core.ReadError as error:
     assert error.kind == "closed"
 else:
     raise AssertionError("a closed reader answered")
+
+seen.clear()
+parent = {"data_source_id": "0" * 32}
+page = {"object": "page", "id": "1" * 32, "parent": parent}
+
+
+def create(request: httpx.Request) -> httpx.Response:
+    seen.append(request)
+    return httpx.Response(200, json=page)
+
+
+runtime = _reader._Runtime(transport=httpx.MockTransport(create))
+with (
+    mock.patch.object(_reader, "_runtime", lambda: runtime),
+    open_writer(token=TOKEN) as writer,
+):
+    assert isinstance(writer, Writer)
+    assert writer.create_page(parent=parent, raw_properties={}) == page
+
+try:
+    writer.create_page(parent=parent, raw_properties={})
+except WriteError as failure:
+    assert failure.outcome == "not_sent"
+else:
+    raise AssertionError("a closed writer answered")
+(request,) = seen
+assert (
+    request.method == "POST" and str(request.url) == "https://api.notion.com/v1/pages"
+)
+assert json.loads(request.content) == {"parent": parent, "properties": {}}
 
 # The guard itself, so a broken guard cannot pass silently.
 try:
