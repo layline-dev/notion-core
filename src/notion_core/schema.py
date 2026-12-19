@@ -41,11 +41,11 @@ def _label(value: object) -> str:
     return value
 
 
-def _entries(items: object) -> None:
+def _entries(items: object) -> dict[str, str]:
     if not isinstance(items, list):
         raise ValueError("Expected an array of options or groups.")
     ids = set()
-    names = set()
+    names: dict[str, str] = {}
     for item in items:
         if not isinstance(item, dict):
             raise ValueError("Expected an option or group object.")
@@ -54,7 +54,8 @@ def _entries(items: object) -> None:
         if key in ids or name in names:
             raise ValueError("Ambiguous option or group.")
         ids.add(key)
-        names.add(name)
+        names[name] = key
+    return names
 
 
 @dataclass(frozen=True)
@@ -93,15 +94,14 @@ class Property:
         return list(self.config.get("groups", [])) if self.type == "status" else []
 
 
-def _property(name: str, raw: object) -> Property:
+def _property(name: str, raw: object) -> tuple[Property, dict[str, str] | None]:
     if not isinstance(raw, dict) or raw.get("name", name) != name:
         raise ValueError("Expected a property matching its name.")
     kind = _label(raw.get("type"))
     config = raw.get(kind)
     if not isinstance(config, dict):
         raise ValueError("Expected a property configuration.")
-    if kind in _CHOICE:
-        _entries(config.get("options"))
+    option_ids = _entries(config.get("options")) if kind in _CHOICE else None
     if kind == "status":
         groups = config.get("groups", [])
         _entries(groups)
@@ -115,9 +115,10 @@ def _property(name: str, raw: object) -> Property:
         for key in ("data_source_id", "database_id"):
             if key in config and not _checks.is_object_id(config[key]):
                 raise ValueError("Invalid relation target.")
-    return Property(
+    prop = Property(
         _label(name), _checks.property_id(raw.get("id"), token=None), kind, raw
     )
+    return prop, option_ids
 
 
 class Schema:
@@ -141,11 +142,21 @@ class Schema:
             properties, dict
         ):
             raise ValueError("Expected a source ID and properties object.")
+        self._option_ids: dict[str, dict[str, str]] = {}
         for name, raw in properties.items():
-            prop = _property(name, raw)
+            prop, option_ids = _property(name, raw)
             if prop.id in self._ids:
                 raise ValueError("Duplicate property ID.")
             self._names[name] = self._ids[prop.id] = prop
+            if option_ids is not None:
+                self._option_ids[name] = option_ids
+
+    def _property_type(self, name: str) -> str | None:
+        prop = self._names.get(name)
+        return prop.type if prop is not None else None
+
+    def _option_id(self, name: str, option: str) -> str | None:
+        return self._option_ids[name].get(option)
 
     @property
     def source_id(self) -> str:
@@ -185,7 +196,9 @@ class Schema:
             if before.type != after.type:
                 changes.append(Change("type", before, after))
                 continue
-            if not _same_json(before.options, after.options):
+            if before.type in _CHOICE and not _same_json(
+                before.config["options"], after.config["options"]
+            ):
                 changes.append(Change("options", before, after))
             if not _same_json(_settings(before), _settings(after)):
                 changes.append(Change("config", before, after))

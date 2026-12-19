@@ -314,6 +314,93 @@ def test_naive_range():
     }
 
 
+@pytest.mark.parametrize("kind", ["select", "status", "multi_select"])
+def test_repeated_choice_lookup_without_copy_or_scan(kind):
+    visits = []
+
+    class Options(list):
+        def __iter__(self):
+            visits.append("iteration")
+            return super().__iter__()
+
+    options = Options({"name": str(i), "id": f"id-{i}"} for i in range(32))
+    schema = Schema(source(X=prop(kind, options=options)))
+    visits.clear()  # Snapshot construction copies and validates the options.
+    values = {"X": ["31", "31"] if kind == "multi_select" else "31"}
+    expected = {"id": "id-31"}
+    for _ in range(2):
+        validate(schema, values)
+        assert encode(schema, values)["X"][kind] == (
+            [expected, expected] if kind == "multi_select" else expected
+        )
+    assert not visits
+
+
+def test_exact_choices_across_fields_and_refresh():
+    options = [{"name": "É", "id": "%3A"}, {"name": "é", "id": ":"}]
+    body = source(
+        Tags=prop("multi_select", options=options),
+        State=prop(
+            "status",
+            "s",
+            options=[{"name": "É", "id": "state"}],
+            groups=[{"name": "É", "id": "group", "option_ids": ["state"]}],
+        ),
+    )
+    old = Schema(body)
+    old.by_name("Tags").options[0].clear()
+    options[0]["name"] = "Renamed"
+    options[1]["id"] = "new"
+    new = Schema(body)
+    assert encode(old, {"Tags": ["é", "É", "é"], "State": "É"}) == {
+        "Tags": {"multi_select": [{"id": ":"}, {"id": "%3A"}, {"id": ":"}]},
+        "State": {"status": {"id": "state"}},
+    }
+    assert encode(new, {"Tags": ["Renamed", "é"], "State": None}) == {
+        "Tags": {"multi_select": [{"id": "%3A"}, {"id": "new"}]},
+        "State": {"status": None},
+    }
+    for snapshot, name in [(old, "Renamed"), (new, "É"), (old, "E\u0301")]:
+        with pytest.raises(ValueError, match="existing option name"):
+            validate(snapshot, {"Tags": [name]})
+
+
+@pytest.mark.parametrize("kind", ["select", "status", "multi_select"])
+@pytest.mark.parametrize("bad", ["private", ["private"], {"private": 1}])
+def test_choice_error_redacted(kind, bad):
+    schema = Schema(source(X=prop(kind, options=OPTIONS)))
+    for operation in (validate, encode):
+        with pytest.raises(ValueError) as caught:
+            operation(schema, {"X": [bad] if kind == "multi_select" else bad})
+        assert str(caught.value) == "Expected an existing option name."
+        assert caught.value.__context__ is caught.value.__cause__ is None
+
+
+@pytest.mark.parametrize("kind", ["select", "status", "multi_select"])
+@pytest.mark.parametrize("name", ["A", "private"])
+def test_unhashable_option_name(kind, name):
+    class U(str):
+        __hash__ = None
+
+        def __str__(self):
+            pytest.fail("Option lookup called overridden __str__")
+
+    schema = Schema(source(X=prop(kind, options=[{"name": "A", "id": "a"}])))
+    values = {"X": [U(name)] if kind == "multi_select" else U(name)}
+    if name == "A":
+        validate(schema, values)
+        expected = {"id": "a"}
+        assert encode(schema, values)["X"][kind] == (
+            [expected] if kind == "multi_select" else expected
+        )
+    else:
+        for operation in (validate, encode):
+            with pytest.raises(ValueError) as caught:
+                operation(schema, values)
+            assert str(caught.value) == "Expected an existing option name."
+            assert caught.value.__context__ is caught.value.__cause__ is None
+
+
 def test_partial_encode(monkeypatch):
     schema = Schema(source(X=prop("checkbox"), Y=prop("title", "t")))
 
