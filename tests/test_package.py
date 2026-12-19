@@ -7,6 +7,7 @@ import notion_core
 
 def test_public_names() -> None:
     assert sorted(notion_core.__all__) == [
+        "Document",
         "ReadError",
         "Reader",
         "Schema",
@@ -37,6 +38,9 @@ def refuse(*args, **kwargs):
 socket.socket.connect = socket.socket.connect_ex = refuse
 socket.create_connection = socket.getaddrinfo = refuse
 import notion_core
+from notion_core.document import Block, Document, DocumentIssue
+assert notion_core.Document is Document
+assert "notion_core.writes" not in sys.modules
 loaded = sorted(m for m in sys.modules if m.split(".")[0] == "django")
 assert not loaded, loaded
 assert not tried, tried

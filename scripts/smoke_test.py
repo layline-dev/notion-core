@@ -139,6 +139,50 @@ assert (
 )
 assert json.loads(request.content) == {"parent": parent, "properties": {}}
 
+seen.clear()
+root = page | {"properties": {}, "last_edited_time": "2026-01-01T00:00:00Z"}
+toggle = {
+    "object": "block",
+    "id": "2" * 32,
+    "parent": {"type": "page_id", "page_id": page["id"]},
+    "type": "toggle",
+    "toggle": {"rich_text": []},
+    "has_children": True,
+}
+leaf = {
+    "object": "block",
+    "id": "3" * 32,
+    "parent": {"type": "block_id", "block_id": toggle["id"]},
+    "type": "paragraph",
+    "paragraph": {"rich_text": [{"plain_text": "Nested"}]},
+    "has_children": False,
+}
+envelope = {"object": "list", "has_more": False, "next_cursor": None}
+paths = {
+    f"/v1/pages/{page['id']}": root,
+    f"/v1/blocks/{page['id']}/children": envelope | {"results": [toggle]},
+    f"/v1/blocks/{toggle['id']}/children": envelope | {"results": [leaf]},
+}
+
+
+def document_answer(request: httpx.Request) -> httpx.Response:
+    seen.append(request)
+    return httpx.Response(200, json=paths[request.url.path])
+
+
+runtime = _reader._Runtime(transport=httpx.MockTransport(document_answer))
+with (
+    mock.patch.object(_reader, "_runtime", lambda: runtime),
+    notion_core.open_reader(token=TOKEN) as reader,
+):
+    document = reader.get_document(page["id"])
+
+assert isinstance(document, notion_core.Document) and document.is_complete
+assert document.blocks[0].children[0] is document.by_id(leaf["id"])
+assert document.plain_text().endswith("Nested")
+assert [r.url.path for r in seen] == [*paths, next(iter(paths))]
+assert all(r.method == "GET" for r in seen)
+
 # The guard itself, so a broken guard cannot pass silently.
 try:
     socket.create_connection(("127.0.0.1", 9))

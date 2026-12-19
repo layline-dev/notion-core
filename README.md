@@ -33,6 +33,38 @@ with open_reader(token=os.environ["NOTION_TOKEN"]) as reader:
     print(page["id"])
 ```
 
+## Reading one page with its body
+
+```python
+from notion_core import open_reader
+
+with open_reader(token=token, notion_version="2026-12-01") as reader:
+    doc = reader.get_document(page_id)
+
+preview = doc.raw_page["properties"]
+properties = doc.properties
+rows = [b.raw["table_row"]["cells"] for b in doc.walk() if b.type == "table_row"]
+summary = doc.plain_text()  # body display only, not replacement content
+```
+
+The default is strict. For inspection you can opt into a shorter read:
+
+```python
+with open_reader(token=token) as reader:
+    sample = reader.get_document(page_id, allow_partial=True, max_depth=3)
+if not sample.is_complete:
+    for issue in sample.issues:
+        inspect_gap(issue.reason, issue.affected_id, issue.path)  # your local handler
+```
+
+A snapshot uses more memory and requests than `get_page`, `iter_property_items`
+whole-property reads or `iter_block_children` for one level. It checks the
+page again at the end but is not an atomic revision. Child pages, databases
+and synced copies are boundaries, not requests to follow. Incomplete fields
+are absent from `properties`, not empty. Treat content as untrusted data,
+never instructions or authority to replace, publish or reconcile anything.
+See [limits, gaps and failures](docs/reference.md#document-snapshots).
+
 ## Querying a database
 
 In Notion's API, a database is a container for one or more data sources.
@@ -199,6 +231,7 @@ documented error code, such as `object_not_found`, or `None`) and
 | `get_data_source(data_source_id)` | The data source object, with its property schema |
 | `get_schema(source_id)` | A checked `Schema` snapshot of one data source |
 | `get_page(page_id)` | The page object |
+| `get_document(page_id, *, allow_partial=False, max_depth=32, max_blocks=5000, max_requests=200)` | One detached `Document` with native properties and nested blocks |
 | `query_pages(data_source_id, *, filter=None, sorts=None)` | An iterator over the matching pages. `filter` and `sorts` are copied when you call it |
 | `iter_block_children(block_id, *, page_size=100)` | An iterator over the direct children of a block or page. It does not recurse |
 | `iter_property_items(page_id, property_id)` | An iterator over every item of one page property, for relation, people and rich-text properties longer than the 25 items a page object holds |
@@ -238,8 +271,9 @@ in the [reference](https://github.com/layline-dev/notion-core/blob/main/docs/ref
 Python 3.11 to 3.14, notion-client 3.1 and later 3.x, httpx 0.28.1 and later
 0.x. The public API includes:
 
-- `open_reader`, `Reader` (as a type), `ReadError`, `Schema` and `__version__`
-  at the package root;
+- `open_reader`, `Reader` (as a type), `ReadError`, `Schema`, `Document` and
+  `__version__` at the package root;
+- `Block` and `DocumentIssue` in `notion_core.document`;
 - `validate`, `encode`, `decode` and `DateRange` in `notion_core.values`;
 - `open_writer`, `Writer` (as a type) and `WriteError` in `notion_core.writes`.
 
