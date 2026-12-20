@@ -71,7 +71,7 @@ def numbered_item(content: _payloads.Content) -> dict[str, Any]:
 
 
 def to_do(content: _payloads.Content, *, checked: bool = False) -> dict[str, Any]:
-    if not isinstance(checked, bool):
+    if type(checked) is not bool:
         raise ValueError
     return _block("to_do", content, checked=checked)
 

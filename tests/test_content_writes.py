@@ -90,6 +90,30 @@ def test_wire(make_reader, notion, version, position):
     ]
 
 
+class DisguisedInt(int):
+    @property
+    def __class__(self):
+        return bool
+
+
+@pytest.mark.parametrize("version", ["2025-09-03", "2026-12-01"])
+def test_trash_rejects_disguised_int(notion, version):
+    notion.add("PATCH", TRASH, ok({"object": "page", "id": PAGE_ID, "in_trash": True}))
+    with (
+        open_writer(token=TOKEN, notion_version=version) as w,
+        pytest.raises(WriteError) as caught,
+    ):
+        w.set_page_in_trash(PAGE_ID, in_trash=DisguisedInt(1))
+    assert not notion.requests
+    assert (caught.value.kind, caught.value.outcome) == ("invalid", "not_sent")
+    assert caught.value.__context__ is caught.value.__cause__ is None
+
+
+def test_to_do_rejects_disguised_int():
+    with pytest.raises(ValueError):
+        blocks.to_do("x", checked=DisguisedInt(1))
+
+
 class DisguisedID(str):
     def replace(self, *args, **kwargs):
         return block(8)["id"].replace("-", "")
@@ -229,9 +253,14 @@ def test_child_mapping_boundaries(notion):
             with pytest.raises(WriteError) as caught:
                 w.append_children(PAGE_ID, children=[item])
             assert (caught.value.kind, caught.value.outcome) == ("invalid", "not_sent")
-        with pytest.raises(WriteError) as caught:
-            w.create_page(parent=PARENT, raw_properties={"x": MappingProxyType({})})
-        assert (caught.value.kind, caught.value.outcome) == ("invalid", "not_sent")
+        for children in (None, [LINE]):
+            with pytest.raises(WriteError) as caught:
+                w.create_page(
+                    parent=PARENT,
+                    raw_properties={"x": MappingProxyType({})},
+                    children=children,
+                )
+            assert (caught.value.kind, caught.value.outcome) == ("invalid", "not_sent")
     assert not notion.requests
 
 

@@ -307,7 +307,7 @@ class Writer:
         session = self._session
         try:
             target = _checks.object_id(page_id, "page_id", session._token)
-            if not isinstance(in_trash, bool):
+            if type(in_trash) is not bool:
                 raise ValueError
         except Exception:
             failure = WriteError("invalid", "not_sent")

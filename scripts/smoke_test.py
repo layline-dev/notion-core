@@ -154,7 +154,8 @@ batch = {
 }
 page_parent = {"page_id": "4" * 32}
 created = {**page, "parent": page_parent}
-answers = iter([created, batch, returned, {**page, "in_trash": False}, returned])
+anchor = "5" * 32
+answers = iter([created, batch, batch, returned, {**page, "in_trash": False}, returned])
 
 
 def content(request: httpx.Request) -> httpx.Response:
@@ -173,6 +174,7 @@ with (
         == created
     )
     assert writer.append_children(page["id"], children=[child]) == batch
+    assert writer.append_children(page["id"], children=[child], after=anchor) == batch
     assert (
         writer.update_block(returned["id"], raw_block={"paragraph": child["paragraph"]})
         == returned
@@ -183,21 +185,23 @@ block_path = f"/v1/blocks/{returned['id']}"
 assert [(r.method, r.url.path) for r in seen] == [
     ("POST", "/v1/pages"),
     ("PATCH", f"/v1/blocks/{page['id']}/children"),
+    ("PATCH", f"/v1/blocks/{page['id']}/children"),
     ("PATCH", block_path),
     ("PATCH", f"/v1/pages/{page['id']}"),
     ("GET", block_path),
 ]
 assert all(not r.url.query for r in seen)
+assert all(r.headers["Notion-Version"] == "2025-09-03" for r in seen)
 assert [json.loads(r.content) for r in seen[:-1]] == [
     {"parent": page_parent, "properties": {}, "children": [child]},
     {"children": [child]},
+    {"children": [child], "after": anchor},
     {"paragraph": child["paragraph"]},
     {"in_trash": False},
 ]
 assert not seen[-1].content
 
 seen.clear()
-anchor = "5" * 32
 answers = iter([batch])
 runtime = _reader._Runtime(transport=httpx.MockTransport(content))
 with (
