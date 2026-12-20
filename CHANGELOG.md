@@ -8,6 +8,10 @@ All notable changes to this project are recorded here. The format follows
 
 ### Added
 
+- Inventory templates and views with `Reader.iter_templates()`, `iter_views()`
+  and `get_view()`. Create a database with its initial schema, create or patch
+  a view, or select a template with `Writer.create_page(template_id=...)`.
+  Template application is asynchronous; writes are never retried.
 - `Writer.upload_file()` for binary streams, `Reader.get_file_upload()` for
   upload state, `notion_core.media` placement builders and
   `Writer.update_page_cover()`. Each upload and attachment step is attempted

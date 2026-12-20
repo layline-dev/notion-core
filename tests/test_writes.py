@@ -39,6 +39,102 @@ def clean(exc: WriteError) -> None:
         assert value not in text
 
 
+@pytest.mark.parametrize("version", ["2025-09-03", "2026-12-01"])
+def test_template_can_still_be_blank(notion, version):
+    parent = {"data_source_id": DATA_SOURCE_ID}
+    result: dict[str, Any] = page() | {"parent": parent, "properties": {}}
+    notion.add("POST", "/v1/pages", ok(result))
+    notion.add("GET", f"/v1/pages/{result['id']}", ok(result))
+    with open_writer(token=TOKEN, notion_version=version) as w:
+        assert (
+            w.create_page(parent=parent, raw_properties={}, template_id=PAGE_ID)
+            == result
+        )
+    (request,) = notion.requests
+    with notion_core.open_reader(token=TOKEN, notion_version=version) as r:
+        assert r.get_page(result["id"])["properties"] == {}
+    assert [r.method for r in notion.requests] == ["POST", "GET"]
+    assert request.headers["Notion-Version"] == version
+    assert notion.body(0) == {
+        "parent": parent,
+        "properties": {},
+        "template": {"type": "template_id", "template_id": PAGE_ID},
+    }
+
+
+@pytest.mark.parametrize(
+    "parent,template,children",
+    [
+        (PARENT, PAGE_ID, None),
+        ({"data_source_id": DATA_SOURCE_ID}, PAGE_ID, []),
+        (
+            {"data_source_id": DATA_SOURCE_ID},
+            PAGE_ID,
+            [{"type": "divider", "divider": {}}],
+        ),
+        ({"data_source_id": DATA_SOURCE_ID}, DATA_SOURCE_ID, None),
+        ({"data_source_id": DATA_SOURCE_ID}, "", None),
+    ],
+)
+def test_invalid_template(notion, parent, template, children):
+    with open_writer(token=TOKEN) as w, pytest.raises(WriteError) as exc:
+        w.create_page(
+            parent=parent, raw_properties={}, template_id=template, children=children
+        )
+    clean(exc.value)
+    assert exc.value.outcome == "not_sent" and not notion.requests
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"id": PAGE_ID},
+        {"id": DATA_SOURCE_ID},
+        {"parent": None},
+        {"parent": PARENT},
+        {"has_more": True},
+        {"parent": {"data_source_id": DATA_SOURCE_ID, "database_id": PAGE_ID}},
+    ],
+)
+def test_bad_template_receipt(notion, changes):
+    parent = {"data_source_id": DATA_SOURCE_ID}
+    notion.add("POST", "/v1/pages", ok(page() | {"parent": parent} | changes))
+    with open_writer(token=TOKEN) as w, pytest.raises(WriteError) as exc:
+        w.create_page(parent=parent, raw_properties={}, template_id=PAGE_ID)
+    assert exc.value.outcome == "unknown" and len(notion.requests) == 1
+
+
+@pytest.mark.parametrize(
+    "method,positional,keywords",
+    [
+        (
+            Writer.create_database,
+            [],
+            ["parent_page_id", "title", "initial_data_source"],
+        ),
+        (Writer.create_view, [], ["database_id", "data_source_id", "raw_view"]),
+        (Writer.update_view, ["view_id"], ["raw_changes"]),
+    ],
+)
+def test_provisioning_signatures(method, positional, keywords):
+    params = inspect.signature(method).parameters
+    assert list(params) == ["self", *positional, *keywords]
+    for name, param in params.items():
+        assert param.default is inspect.Parameter.empty
+        assert param.kind is (
+            inspect.Parameter.KEYWORD_ONLY
+            if name in keywords
+            else inspect.Parameter.POSITIONAL_OR_KEYWORD
+        )
+
+
+def test_raw_property_nested_key_conversion(notion):
+    notion.add("POST", "/v1/pages", ok(page()))
+    with open_writer(token=TOKEN) as writer:
+        writer.create_page(parent=PARENT, raw_properties={"x": {1: True}})
+    assert notion.body(0)["properties"] == {"x": {"1": True}}
+
+
 def test_public_surface() -> None:
     assert sorted(writes.__all__) == ["WriteError", "Writer", "open_writer"]
     assert not any(hasattr(notion_core, name) for name in writes.__all__)
@@ -50,6 +146,9 @@ def test_public_surface() -> None:
         "update_block",
         "set_page_in_trash",
         "create_page",
+        "create_database",
+        "create_view",
+        "update_view",
         "update_page_properties",
         "upload_file",
         "update_page_cover",
@@ -65,7 +164,14 @@ def test_public_surface() -> None:
             "min_interval_seconds",
         }
     params = inspect.signature(Writer.create_page).parameters
-    assert list(params) == ["self", "parent", "raw_properties", "children"]
+    assert list(params) == [
+        "self",
+        "parent",
+        "raw_properties",
+        "children",
+        "template_id",
+    ]
+    assert params["template_id"].default is None
     assert params["children"].default is None
     for name in ("append_children", "update_block", "set_page_in_trash"):
         assert not hasattr(notion_core.Reader, name)

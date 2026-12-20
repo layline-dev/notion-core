@@ -6,7 +6,7 @@ from types import TracebackType
 from typing import Any, Literal
 from uuid import UUID
 
-from notion_core import _checks, _failures, _reader, _responses, _uploads
+from notion_core import _checks, _failures, _provisioning, _reader, _responses, _uploads
 from notion_core import _write_payloads as _payloads
 from notion_core._errors import Kind, ReadError
 from notion_core.media import UploadReference
@@ -250,14 +250,92 @@ class Writer:
             )
         raise failure
 
+    def create_database(
+        self, *, parent_page_id: str, title: str, initial_data_source: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """Create one database with its initial source; never amend a schema."""
+        self._ensure_open()
+        session = self._session
+        try:
+            target = _checks.object_id(parent_page_id, "parent_page_id", session._token)
+            body = _provisioning.database(
+                target, title, initial_data_source, session._token
+            )
+        except Exception:
+            failure = WriteError("invalid", "not_sent")
+        else:
+            return self._write(
+                lambda: session._sdk.databases.create(**body),
+                lambda result: _responses.database_created(
+                    result, session._token, target
+                ),
+            )
+        raise failure
+
+    def create_view(
+        self, *, database_id: str, data_source_id: str, raw_view: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """Create a normal view, requiring a receipt scoped to both IDs."""
+        self._ensure_open()
+        session = self._session
+        try:
+            database = _checks.object_id(database_id, "database_id", session._token)
+            source = _checks.object_id(data_source_id, "data_source_id", session._token)
+            if UUID(database) == UUID(source):
+                raise ValueError
+            body = _provisioning.view(raw_view, session._token, creating=True)
+            body.update(database_id=database, data_source_id=source)
+            _payloads.check_size(body)
+        except Exception:
+            failure = WriteError("invalid", "not_sent")
+        else:
+            return self._write(
+                lambda: session._sdk.views.create(**body),
+                lambda result: _responses.view(
+                    result,
+                    session._token,
+                    database_id=database,
+                    data_source_id=source,
+                    layout=body["type"],
+                    writing=True,
+                ),
+            )
+        raise failure
+
+    def update_view(
+        self, view_id: str, *, raw_changes: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """Patch explicit settings once, without retrieving or merging the view."""
+        self._ensure_open()
+        session = self._session
+        try:
+            target = _checks.object_id(view_id, "view_id", session._token)
+            body = _provisioning.view(raw_changes, session._token, creating=False)
+            _payloads.check_size(body)
+        except Exception:
+            failure = WriteError("invalid", "not_sent")
+        else:
+            return self._write(
+                lambda: session._sdk.views.update(target, **body),
+                lambda result: _responses.view(
+                    result,
+                    session._token,
+                    target=target,
+                    layout=body.get("configuration", {}).get("type"),
+                    writing=True,
+                ),
+            )
+        raise failure
+
     def create_page(
         self,
         *,
         parent: Mapping[str, str],
         raw_properties: Mapping[str, Any],
         children: Sequence[Mapping[str, Any]] | None = None,
+        template_id: str | None = None,
     ) -> dict[str, Any]:
-        """POST once, optionally with initial children. Never split a request."""
+        """POST once with optional children or an asynchronous template."""
         session = self._session
         self._ensure_open()
         try:
@@ -266,7 +344,12 @@ class Writer:
                 "parent": target,
                 "properties": _properties(raw_properties),
             }
-            if children is not None:
+            if template_id is not None:
+                body["template"] = _payloads.template(
+                    target, template_id, children, session._token
+                )
+                _provisioning.check_token(body["properties"], session._token)
+            elif children is not None:
                 body["children"] = _payloads.children(children)
             _payloads.check_size(body)
             attachments = _attachments(body, session._token)
@@ -275,21 +358,29 @@ class Writer:
         else:
 
             def receipt(result: object) -> dict[str, Any]:
-                with_children = "children" in body
-                check_content = with_children or bool(attachments)
+                require_parent = "children" in body or "template" in body
+                check_content = require_parent or bool(attachments)
                 page = _page(result, target, session._token, terminal=check_content)
+                if require_parent and "parent" not in page:
+                    raise ValueError
+                if "template" in body:
+                    ids = [
+                        page["id"],
+                        target["data_source_id"],
+                        body["template"]["template_id"],
+                    ]
+                    if "database_id" in page["parent"]:
+                        ids.append(page["parent"]["database_id"])
+                    if len(set(map(UUID, ids))) != len(ids):
+                        raise ValueError
                 if check_content:
-                    # Only children require a parent echo. If present, _page
-                    # already checked its ID, type and any database ID.
                     (key,) = target
                     allowed = {key, "type"}
                     if key == "data_source_id":
                         allowed.add("database_id")
-                    if (
-                        (with_children and "parent" not in page)
-                        or set(page.get("parent", {})) - allowed
-                        or UUID(page["id"]) == UUID(target[key])
-                    ):
+                    if set(page.get("parent", {})) - allowed or UUID(
+                        page["id"]
+                    ) == UUID(target[key]):
                         raise ValueError
                 return page
 

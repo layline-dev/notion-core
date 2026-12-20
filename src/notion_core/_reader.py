@@ -239,6 +239,43 @@ class Reader:
                 return schema
         raise _responses.malformed("Invalid or mismatched data source schema.")
 
+    def iter_templates(self, data_source_id: str) -> Iterator[dict[str, Any]]:
+        """Yield template metadata without selecting a default."""
+        self._ensure_open()
+        source = _checks.object_id(data_source_id, "data_source_id", self._token)
+        return self._items(
+            self._inventory(
+                self._sdk.data_sources.list_templates, data_source_id=source
+            )
+        )
+
+    def iter_views(self, database_id: str) -> Iterator[dict[str, Any]]:
+        """Yield view references without retrieving individual views."""
+        self._ensure_open()
+        database = _checks.object_id(database_id, "database_id", self._token)
+        return self._items(self._inventory(self._sdk.views.list, database_id=database))
+
+    def _inventory(
+        self, fetch: Callable[..., object], **scope: str
+    ) -> Iterator[_Batch]:
+        seen: set[str] = set()
+        cursor: str | None = None
+        while True:
+            result = self._send(partial(fetch, **scope, **_cursor(cursor)))
+            batch, items, cursor = _responses.inventory(
+                result, self._token, seen, **scope
+            )
+            yield batch, items
+            if cursor is None:
+                return
+
+    def get_view(self, view_id: str) -> dict[str, Any]:
+        """Retrieve a view; partial views may omit the source."""
+        self._ensure_open()
+        target = _checks.object_id(view_id, "view_id", self._token)
+        result = self._send(partial(self._sdk.views.retrieve, target))
+        return _responses.view(result, self._token, target=target)
+
     def get_page(self, page_id: str) -> dict[str, Any]:
         """The page object, as Notion's JSON."""
         self._ensure_open()
