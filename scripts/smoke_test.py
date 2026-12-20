@@ -45,7 +45,7 @@ from notion_core.writes import WriteError, Writer, open_writer  # noqa: E402
 location = Path(notion_core.__file__).resolve()
 assert "site-packages" in location.parts, f"imported from the source tree: {location}"
 assert (location.parent / "py.typed").exists(), "py.typed missing from the wheel"
-assert notion_core.__version__ == metadata.version("notion-core")
+assert notion_core.__version__ == metadata.version("notion-core") == "0.2.0"
 assert importlib.util.find_spec("django") is None, "django is installed"
 
 DATABASE_ID = "00000000-0000-4000-8000-0000000000d1"

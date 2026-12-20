@@ -6,6 +6,14 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-20
+
+### Changed
+
+- `iter_property_items()` now rejects a single Files item that signals
+  further results or incomplete work before yielding it. Existing read
+  signatures and the default Notion API version (`2025-09-03`) are unchanged.
+
 ### Added
 
 - Inventory templates and views with `Reader.iter_templates()`, `iter_views()`
@@ -70,5 +78,6 @@ First release.
 - `trust_env` (default `False`) to let httpx read proxy and certificate
   settings from the environment.
 
-[Unreleased]: https://github.com/layline-dev/notion-core/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/layline-dev/notion-core/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/layline-dev/notion-core/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/layline-dev/notion-core/releases/tag/v0.1.0

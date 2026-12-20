@@ -37,7 +37,12 @@ def test_reader_contract() -> None:
     }
 
 
+def test_candidate_version() -> None:
+    assert notion_core.__version__ == "0.2.0"
+
+
 def test_version_matches_the_installed_metadata() -> None:
+    assert metadata.version("notion-core") == "0.2.0"
     assert notion_core.__version__ == metadata.version("notion-core")
 
 

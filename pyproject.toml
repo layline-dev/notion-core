@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "notion-core"
 dynamic = ["version"]
-description = "Synchronous Notion reads, single-attempt page creation and property updates via notion-client, with response checks and redacted errors."
+description = "Synchronous Notion reads and single-attempt writes via notion-client, with response checks and redacted errors."
 readme = "README.md"
 authors = [{ name = "Layline LLC" }]
 license = "BSD-3-Clause"

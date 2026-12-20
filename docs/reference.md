@@ -184,10 +184,11 @@ parent with `get_data_source` or `get_schema(...).raw` before relying on them.
 
 Create the target source before defining a dependent relation. Under
 `relation`, supply its `data_source_id`, `type` (`single_property` or
-`dual_property`) and the matching empty object. A dual relation can affect
-the target. Inspect the returned schema separately: compare the direction,
-target and, for a reciprocal relation, `dual_property.synced_property_id`
-against the other schema. Keep exact property IDs, not display names.
+`dual_property`) and the matching empty object. A dual relation can add a
+reciprocal property to the target data source. Read both schemas after
+creation. Verify the direction and target, and match any reciprocal
+`dual_property.synced_property_id` to the property ID in the other schema.
+Keep exact property IDs, not display names.
 There is no standalone source creation, migration, replacement or repair.
 
 `iter_templates(data_source_id)` reads the `templates` array (`id`, `name`,
@@ -202,7 +203,9 @@ asynchronous: a blank page is not a failed create. Inspect `get_page` or
 `iter_views(database_id)` yields raw references (`object: view`, `id`) from
 `type: view` lists with a `view` object. Neither inventory expands items.
 Both require `has_more` and `next_cursor` (null at the end) and follow
-nonblank cursors even through empty batches. Finish iteration before acting.
+nonblank cursors even through empty batches. On every batch, including
+those with `has_more: true`, top-level `next_url` and `incomplete_reason`
+must be absent or null. Finish iteration before acting.
 `get_view(view_id)` checks a terminal view's ID, database parent and layout.
 Partial views can omit name and source. Dashboards can have a null source.
 Do not treat missing data as proof of a match.
