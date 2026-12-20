@@ -61,12 +61,12 @@ def _failure(error: ReadError) -> WriteError:
 def _parent(parent: Mapping[str, str], token: str) -> dict[str, str]:
     if not isinstance(parent, Mapping):
         raise ValueError
-    target = dict(parent)
-    (key,) = target
-    if key not in ("page_id", "data_source_id"):
+    ((raw_key, uid),) = parent.items()
+    supported = ("page_id", "data_source_id")
+    key = _payloads._bounded_string(raw_key, max(map(len, supported)))
+    if key not in supported:
         raise ValueError
-    _checks.object_id(target[key], key, token)
-    return target
+    return {key: _checks.object_id(uid, key, token)}
 
 
 def _properties(
@@ -76,7 +76,7 @@ def _properties(
         raise ValueError
     values = dict(properties)
     if not all(
-        isinstance(k, str) and k.strip() and isinstance(v, Mapping)
+        isinstance(k, str) and (bounded or k.strip()) and isinstance(v, Mapping)
         for k, v in values.items()
     ):
         raise ValueError

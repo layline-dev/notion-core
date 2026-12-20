@@ -91,7 +91,10 @@ def appended(
         seen.add(UUID(after))
     parent_kind = None
     for item, child in zip(items, children, strict=True):
-        block(item, token, expected=child["type"])
+        kind = child["type"]
+        block(item, token, expected=kind)
+        if child[kind].get("children") and item.get("has_children") is False:
+            raise malformed("Appended block contradicts supplied children.")
         uid = UUID(item["id"])
         parent = item.get("parent")
         if uid in seen or not isinstance(parent, dict):

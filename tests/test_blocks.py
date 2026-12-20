@@ -26,6 +26,55 @@ def test_unknown_color_subclass(blocks):
         blocks.text("x", color=UnhashableColor("unknown"))
 
 
+class MisleadingText(str):
+    def __str__(self):
+        return "short"
+
+    def __len__(self):
+        return 1
+
+    def encode(self, *args, **kwargs):
+        return b"x"
+
+    def strip(self, chars=None):
+        return "not blank"
+
+
+def test_color_bounded_before_copy(blocks, monkeypatch):
+    payloads = importlib.import_module("notion_core._write_payloads")
+    bounded = payloads._bounded_string
+    large = MisleadingText("x" * 4096)
+    checked = []
+
+    def observe(value, limit):
+        if value is large:
+            checked.append(limit)
+        return bounded(value, limit)
+
+    monkeypatch.setattr(payloads, "_bounded_string", observe)
+    with pytest.raises(ValueError):
+        blocks.text("x", color=large)
+    assert checked == [len("purple_background")]
+    span = blocks.text("x", color=MisleadingText("purple_background"))
+    assert span["annotations"]["color"] == "purple_background"
+
+
+@pytest.mark.parametrize("field", ["content", "link"])
+@pytest.mark.parametrize("value", ["x" * 2001, "😀" * 1001], ids=["length", "units"])
+def test_text_limits_ignore_overrides(blocks, field, value):
+    kwargs = {"content": "ok", field: MisleadingText(value)}
+    with pytest.raises(ValueError):
+        blocks.text(**kwargs)
+
+
+def test_plain_text_and_link(blocks):
+    data = blocks.text(MisleadingText("abc"), link=MisleadingText("url"))["text"]
+    assert type(data["content"]) is str and data["content"] == "abc"
+    assert type(data["link"]["url"]) is str and data["link"]["url"] == "url"
+    with pytest.raises(ValueError):
+        blocks.text("ok", link=MisleadingText("  "))
+
+
 def test_detached_style_and_link_limits(blocks):
     link = "https://example.org/x"
     pairs, odd = divmod(2000 - len(link), 2)

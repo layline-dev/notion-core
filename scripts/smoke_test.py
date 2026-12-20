@@ -179,7 +179,22 @@ with (
     )
     assert writer.set_page_in_trash(page["id"], in_trash=False)["in_trash"] is False
     assert reader.get_block(returned["id"]) == returned
-assert [r.method for r in seen] == ["POST", "PATCH", "PATCH", "PATCH", "GET"]
+block_path = f"/v1/blocks/{returned['id']}"
+assert [(r.method, r.url.path) for r in seen] == [
+    ("POST", "/v1/pages"),
+    ("PATCH", f"/v1/blocks/{page['id']}/children"),
+    ("PATCH", block_path),
+    ("PATCH", f"/v1/pages/{page['id']}"),
+    ("GET", block_path),
+]
+assert all(not r.url.query for r in seen)
+assert [json.loads(r.content) for r in seen[:-1]] == [
+    {"parent": page_parent, "properties": {}, "children": [child]},
+    {"children": [child]},
+    {"paragraph": child["paragraph"]},
+    {"in_trash": False},
+]
+assert not seen[-1].content
 seen.clear()
 root = page | {"properties": {}, "last_edited_time": "2026-01-01T00:00:00Z"}
 toggle = {

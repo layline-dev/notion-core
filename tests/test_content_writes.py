@@ -250,6 +250,51 @@ def test_child_create_parent(notion, key, extra, uid):
     assert [(r.method, r.url.path) for r in notion.requests] == [("POST", "/v1/pages")]
 
 
+class MisleadingParentKey(str):
+    __hash__ = str.__hash__
+
+    def __eq__(self, other):
+        return True
+
+    def __len__(self):
+        return 1
+
+    def __str__(self):
+        return "page_id"
+
+
+@pytest.mark.parametrize("key", ["x" * 4096, "other"], ids=["oversized", "unknown"])
+def test_invalid_parent_key_before_size(notion, monkeypatch, key):
+    def unexpected_size(body):
+        pytest.fail("invalid parent reached check_size")
+
+    monkeypatch.setattr("notion_core._write_payloads.check_size", unexpected_size)
+    parent: dict[str, str] = {MisleadingParentKey(key): PAGE_ID}
+    with open_writer(token=TOKEN) as w, pytest.raises(WriteError) as caught:
+        w.create_page(parent=parent, raw_properties={}, children=[LINE])
+    assert (caught.value.kind, caught.value.outcome) == ("invalid", "not_sent")
+    assert not notion.requests
+
+
+@pytest.mark.parametrize("key", ["page_id", "data_source_id"])
+def test_plain_parent_key_before_size(notion, monkeypatch, key):
+    seen = []
+
+    def observe(body):
+        seen.extend(body["parent"])
+
+    monkeypatch.setattr("notion_core._write_payloads.check_size", observe)
+    parent: dict[str, str] = {MisleadingParentKey(key): PAGE_ID}
+    result = {**page(), "parent": {key: PAGE_ID}}
+    notion.add("POST", "/v1/pages", ok(result))
+    with open_writer(token=TOKEN) as w:
+        assert (
+            w.create_page(parent=parent, raw_properties={}, children=[LINE]) == result
+        )
+    assert seen == [key] and type(seen[0]) is str
+    assert notion.body(0)["parent"] == {key: PAGE_ID}
+
+
 def test_child_create_typed_source(notion):
     parent = {"data_source_id": PAGE_ID}
     result = {
@@ -363,11 +408,118 @@ def test_bounded_alias_snapshot(notion, monkeypatch, operation):
     assert all(size <= 500_000 for size in sizes)
 
 
+@pytest.mark.parametrize("operation", ["append", "update", "create"])
+@pytest.mark.parametrize("as_key", [True, False])
+def test_bound_before_json_escape(notion, monkeypatch, operation, as_key):
+    class Misleading(str):
+        def __len__(self):
+            return 1
+
+        def __str__(self):
+            return "small"
+
+    large = Misleading("x" * 500_001)
+    escape = json.encoder.encode_basestring
+    oversized = []
+
+    def observe(value):
+        if str.__len__(value) > 500_000:
+            oversized.append(True)
+        return escape(value)
+
+    monkeypatch.setattr(json.encoder, "encode_basestring", observe)
+    text = {large: "ok"} if as_key else {"content": large}
+    patch = {"paragraph": {"rich_text": [{"type": "text", "text": text}]}}
+    with open_writer(token=TOKEN) as w, pytest.raises(WriteError) as caught:
+        if operation == "create":
+            w.create_page(parent=PARENT, raw_properties=patch, children=[LINE])
+        elif operation == "update":
+            w.update_block(BLOCK_ID, raw_block=patch)
+        else:
+            w.append_children(PAGE_ID, children=[PARA | patch])
+    assert (caught.value.kind, caught.value.outcome) == ("invalid", "not_sent")
+    assert not oversized and not notion.requests
+
+
+def test_nested_property_key_collision(notion):
+    with open_writer(token=TOKEN) as w, pytest.raises(WriteError) as caught:
+        w.create_page(
+            parent=PARENT, raw_properties={"x": {1: True, "1": False}}, children=[LINE]
+        )
+    assert (caught.value.kind, caught.value.outcome) == ("invalid", "not_sent")
+    assert not notion.requests
+
+
+def test_child_create_never_calls_key_strip(notion):
+    class Trap(str):
+        def strip(self, chars=None):
+            pytest.fail("called supplied strip before snapshot")
+
+    notion.add("POST", "/v1/pages", ok(CREATED))
+    with open_writer(token=TOKEN) as w:
+        props = {Trap("Title"): {}}
+        assert (
+            w.create_page(parent=PARENT, raw_properties=props, children=[LINE])
+            == CREATED
+        )
+    assert notion.body(0)["properties"] == {"Title": {}}
+
+
+@pytest.mark.parametrize("as_key", [True, False])
+def test_control_string_escaped_in_chunks(notion, monkeypatch, as_key):
+    escape = json.encoder.encode_basestring
+    sizes = []
+
+    def observe(value):
+        if "\x01" in value:
+            sizes.append(len(value))
+        return escape(value)
+
+    monkeypatch.setattr(json.encoder, "encode_basestring", observe)
+    controls = "\x01" * 90_000
+    prop = {controls: "ok"} if as_key else {"value": controls}
+    with open_writer(token=TOKEN) as w, pytest.raises(WriteError) as caught:
+        w.create_page(parent=PARENT, raw_properties={"x": prop}, children=[LINE])
+    assert (caught.value.kind, caught.value.outcome) == ("invalid", "not_sent")
+    assert sizes and max(sizes) <= 4096 and sum(sizes) < len(controls)
+    assert not notion.requests
+
+
+def test_child_create_blank_property_subclass(notion):
+    class Blank(str):
+        def strip(self, chars=None):
+            return "name"
+
+    notion.add("POST", "/v1/pages", ok(CREATED))
+    with open_writer(token=TOKEN) as w, pytest.raises(WriteError) as caught:
+        w.create_page(parent=PARENT, raw_properties={Blank(" "): {}}, children=[LINE])
+    assert (caught.value.kind, caught.value.outcome) == ("invalid", "not_sent")
+    assert not notion.requests
+
+
+@pytest.mark.parametrize(
+    "fields", [{}, {"has_children": True}, {"has_children": False}]
+)
+def test_nested_receipt(notion, fields):
+    children = [LINE, nested([LINE])]
+    batch = listing([TWO | {"has_children": False}, ONE | fields])
+    notion.add("PATCH", APPEND, ok(batch))
+    with open_writer(token=TOKEN) as w:
+        if fields.get("has_children") is False:
+            with pytest.raises(WriteError) as caught:
+                w.append_children(PAGE_ID, children=children)
+            assert (caught.value.kind, caught.value.outcome) == ("malformed", "unknown")
+        else:
+            assert w.append_children(PAGE_ID, children=children) == batch
+    assert [(r.method, r.url.path) for r in notion.requests] == [("PATCH", APPEND)]
+    assert notion.body(0) == {"children": children}
+
+
 def test_limits(notion):
     children = [nested([LINE] * 9)] * 100
     body = {
         "parent": PARENT,
-        "properties": {"x": {"value": '😀"'}},
+        "properties": {"x": {"value": "x" * 4095 + '\\😀"\x01\n' * 1000}},
         "children": children,
     }
     space = 500_000 - len(
@@ -381,6 +533,7 @@ def test_limits(notion):
             w.create_page(parent=PARENT, raw_properties=props, children=children)
             == CREATED
         )
+        assert notion.body(0) == body
         props["x"]["value"] += "x"
         with pytest.raises(WriteError) as caught:
             w.create_page(parent=PARENT, raw_properties=props, children=children)
