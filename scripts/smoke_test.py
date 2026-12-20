@@ -32,13 +32,14 @@ assert "notion_core" not in sys.modules, "notion_core imported before the guard"
 import importlib.util  # noqa: E402
 import json  # noqa: E402
 from importlib import metadata  # noqa: E402
+from io import BytesIO  # noqa: E402
 from pathlib import Path  # noqa: E402
 from unittest import mock  # noqa: E402
 
 import httpx  # noqa: E402
 
 import notion_core  # noqa: E402
-from notion_core import _reader, blocks, values  # noqa: E402
+from notion_core import _reader, blocks, media, values  # noqa: E402
 from notion_core.writes import WriteError, Writer, open_writer  # noqa: E402
 
 location = Path(notion_core.__file__).resolve()
@@ -261,6 +262,40 @@ assert document.blocks[0].children[0] is document.by_id(leaf["id"])
 assert document.plain_text().endswith("Nested")
 assert [r.url.path for r in seen] == [*paths, next(iter(paths))]
 assert all(r.method == "GET" for r in seen)
+
+seen.clear()
+upload_id = "8" * 32
+upload_path = f"/v1/file_uploads/{upload_id}"
+upload_state = {"object": "file_upload", "id": upload_id, "status": "uploaded"}
+
+
+def upload_answer(request: httpx.Request) -> httpx.Response:
+    seen.append(request)
+    state = upload_state if len(seen) > 1 else dict(upload_state, status="pending")
+    return httpx.Response(200, json=state)
+
+
+runtime = _reader._Runtime(transport=httpx.MockTransport(upload_answer))
+source_bytes = BytesIO(b"fixture")
+with (
+    mock.patch.object(_reader, "_runtime", lambda: runtime),
+    open_writer(token=TOKEN) as writer,
+    notion_core.open_reader(token=TOKEN) as reader,
+):
+    upload = writer.upload_file(
+        source_bytes, filename="a.png", content_type="image/png"
+    )
+    assert reader.get_file_upload(upload.id) == upload_state
+assert not source_bytes.closed and isinstance(upload, media.UploadReference)
+assert media.image_block(upload)["image"] == media.page_cover(upload)
+assert media.files_entry(upload)["file_upload"]["id"] == upload_id
+assert media.file_block(upload)["file"] == media.files_entry(upload)
+assert [(r.method, r.url.path) for r in seen] == [
+    ("POST", "/v1/file_uploads"),
+    ("POST", upload_path + "/send"),
+    ("GET", upload_path),
+]
+assert b"fixture" in seen[1].content
 
 # The guard itself, so a broken guard cannot pass silently.
 try:

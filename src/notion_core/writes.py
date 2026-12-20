@@ -1,15 +1,15 @@
 """Synchronous page writes. A write is never replayed."""
 
 import contextlib
-import json
 from collections.abc import Callable, Mapping, Sequence
 from types import TracebackType
 from typing import Any, Literal
 from uuid import UUID
 
-from notion_core import _checks, _failures, _reader, _responses
+from notion_core import _checks, _failures, _reader, _responses, _uploads
 from notion_core import _write_payloads as _payloads
 from notion_core._errors import Kind, ReadError
+from notion_core.media import UploadReference
 
 __all__ = ["WriteError", "Writer", "open_writer"]
 
@@ -34,6 +34,9 @@ class WriteError(Exception):
         self.status = status
         self.code = code
         self.retry_after = retry_after
+        self.stage: str | None = None
+        self.upload_id: str | None = None
+        self.part_number: int | None = None
 
     def __str__(self) -> str:
         if self.kind == "cleanup":
@@ -69,29 +72,49 @@ def _parent(parent: Mapping[str, str], token: str) -> dict[str, str]:
     return {key: _checks.object_id(uid, key, token)}
 
 
-def _properties(
-    properties: Mapping[str, Any], *, bounded: bool = False
-) -> dict[str, Any]:
+def _properties(properties: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(properties, Mapping):
         raise ValueError
-    # Snapshot before pacing. For content requests, bound the input while
-    # consuming it rather than first collecting every caller-supplied key.
-    if bounded:
-        snapshot: dict[str, Any] = _payloads._snapshot(properties)
-    else:
-        values = dict(properties)
-        if not all(
-            isinstance(k, str) and str.strip(k) and isinstance(v, Mapping)
-            for k, v in values.items()
-        ):
-            raise ValueError
-        encoded = json.dumps(values, ensure_ascii=False, allow_nan=False).encode()
-        snapshot = json.loads(encoded, object_pairs_hook=_checks._unique_keys)
+    snapshot: dict[str, Any] = _payloads._snapshot(properties)
     return snapshot
 
 
-def _page(result: object, target: dict[str, str] | str, token: str) -> dict[str, Any]:
+def _attachments(body: dict[str, Any], token: str) -> set[str]:
+    """Collect reconciliation IDs from detached native blocks and files entries."""
+    ids: dict[UUID, str] = {}
+
+    def remember(data: dict[str, Any]) -> None:
+        uid = _checks.object_id(data["file_upload"]["id"], "upload_id", token)
+        ids.setdefault(UUID(uid), uid)
+
+    def collect(items: list[dict[str, Any]]) -> None:
+        for item in items:
+            data = item[item["type"]]
+            if "file_upload" in data:
+                remember(data)
+            if "children" in data:
+                collect(data["children"])
+
+    collect(body.get("children", []))
+    for prop in body.get("properties", {}).values():
+        files = prop.get("files")
+        if isinstance(files, list):
+            for entry in files:
+                if isinstance(entry, dict) and entry.get("type") == "file_upload":
+                    remember(entry)
+    return set(ids.values())
+
+
+def _page(
+    result: object,
+    target: dict[str, str] | str,
+    token: str,
+    *,
+    terminal: bool = False,
+) -> dict[str, Any]:
     page = _responses.single(result, "page")
+    if terminal:
+        _responses.check_terminal(page)
     returned_id = _checks.object_id(page.get("id"), "id", token)
     if isinstance(target, str):
         if UUID(returned_id) != UUID(target):
@@ -173,6 +196,60 @@ class Writer:
             return
         raise WriteError("cleanup", "unknown")
 
+    def upload_file(
+        self,
+        stream: _uploads.Stream,
+        *,
+        filename: str,
+        content_type: str,
+        size: int | None = None,
+    ) -> UploadReference:
+        """Upload from the current position without closing or attaching the stream."""
+        self._ensure_open()
+        transfer = _uploads.Upload(self)
+        try:
+            return transfer.run(stream, filename, content_type, size)
+        except Exception as exc:
+            if transfer.stage in ("validate", "read"):
+                failure = WriteError("invalid", "not_sent")
+            elif isinstance(exc, WriteError):
+                failure = exc
+            else:
+                failure = WriteError("fatal", "unknown")
+        failure.stage = transfer.stage
+        failure.upload_id = transfer.uid
+        failure.part_number = transfer.number
+        raise failure
+
+    def update_page_cover(
+        self, page_id: str, *, cover: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """Attach an uploaded cover once, without reading or changing properties."""
+        self._ensure_open()
+        session = self._session
+        try:
+            target = _checks.object_id(page_id, "page_id", session._token)
+            data = _payloads.cover(cover)
+            uid = _checks.object_id(
+                data["file_upload"]["id"], "upload_id", session._token
+            )
+            _payloads.check_size({"cover": data})
+        except Exception:
+            failure = WriteError("invalid", "not_sent")
+        else:
+
+            def receipt(result: object) -> dict[str, Any]:
+                page = _page(result, target, session._token, terminal=True)
+                _responses.attachment(page.get("cover"), uid)
+                return page
+
+            return self._write(
+                lambda: session._sdk.pages.update(page_id=target, cover=data),
+                receipt,
+                attachments={uid},
+            )
+        raise failure
+
     def create_page(
         self,
         *,
@@ -187,34 +264,40 @@ class Writer:
             target = _parent(parent, session._token)
             body: dict[str, Any] = {
                 "parent": target,
-                "properties": _properties(raw_properties, bounded=children is not None),
+                "properties": _properties(raw_properties),
             }
             if children is not None:
                 body["children"] = _payloads.children(children)
-                _payloads.check_size(body)
+            _payloads.check_size(body)
+            attachments = _attachments(body, session._token)
         except Exception:
             failure = WriteError("invalid", "not_sent")
         else:
 
             def receipt(result: object) -> dict[str, Any]:
-                page = _page(result, target, session._token)
-                if "children" in body:
-                    _responses.check_terminal(page)
-                    # _page already checks the expected ID and any type or
-                    # database ID. Content creates also require a unique parent.
+                with_children = "children" in body
+                check_content = with_children or bool(attachments)
+                page = _page(result, target, session._token, terminal=check_content)
+                if check_content:
+                    # Only children require a parent echo. If present, _page
+                    # already checked its ID, type and any database ID.
                     (key,) = target
                     allowed = {key, "type"}
                     if key == "data_source_id":
                         allowed.add("database_id")
                     if (
-                        "parent" not in page
-                        or set(page["parent"]) - allowed
+                        (with_children and "parent" not in page)
+                        or set(page.get("parent", {})) - allowed
                         or UUID(page["id"]) == UUID(target[key])
                     ):
                         raise ValueError
                 return page
 
-            return self._write(lambda: session._sdk.pages.create(**body), receipt)
+            return self._write(
+                lambda: session._sdk.pages.create(**body),
+                receipt,
+                attachments=attachments,
+            )
         # Raise outside handlers: exception context can contain caller data.
         raise failure
 
@@ -226,6 +309,9 @@ class Writer:
         try:
             target = _checks.object_id(page_id, "page_id", self._session._token)
             properties = _properties(raw_properties)
+            body = {"properties": properties}
+            _payloads.check_size(body)
+            attachments = _attachments(body, self._session._token)
             if not properties:
                 raise ValueError
         except Exception:
@@ -236,7 +322,10 @@ class Writer:
                 lambda: session._sdk.pages.update(
                     page_id=target, properties=properties
                 ),
-                lambda result: _page(result, target, session._token),
+                lambda result: _page(
+                    result, target, session._token, terminal=bool(attachments)
+                ),
+                attachments=attachments,
             )
         raise failure
 
@@ -269,6 +358,7 @@ class Writer:
                 else:
                     raise ValueError
             _payloads.check_size(body)
+            attachments = _attachments(body, session._token)
         except Exception:
             failure = WriteError("invalid", "not_sent")
         else:
@@ -277,6 +367,7 @@ class Writer:
                 lambda result: _responses.appended(
                     result, session._token, target, items, after
                 ),
+                attachments=attachments,
             )
         raise failure
 
@@ -314,8 +405,7 @@ class Writer:
         else:
 
             def receipt(result: object) -> dict[str, Any]:
-                page = _page(result, target, session._token)
-                _responses.check_terminal(page)
+                page = _page(result, target, session._token, terminal=True)
                 if (
                     page.get("in_trash") is not in_trash
                     or page.get("archived", in_trash) is not in_trash
@@ -330,13 +420,20 @@ class Writer:
         raise failure
 
     def _write(
-        self, send: Callable[[], object], receipt: Callable[[object], dict[str, Any]]
+        self,
+        send: Callable[[], object],
+        receipt: Callable[[object], dict[str, Any]],
+        *,
+        before_send: Callable[[], None] | None = None,
+        attachments: set[str] | None = None,
     ) -> dict[str, Any]:
         session = self._session
-
         outcome: _Outcome = "not_sent"
         try:
             session._pace()
+            self._ensure_open()
+            if before_send is not None:
+                before_send()
             outcome = "unknown"
             result = session._attempt(send)
         except Exception:
@@ -344,11 +441,16 @@ class Writer:
             failure = WriteError("fatal", outcome)
         else:
             if isinstance(result, _failures.Failure):
-                raise _failure(result.error)
-            try:
-                return receipt(result)
-            except Exception:
-                failure = WriteError("malformed", "unknown")
+                failure = _failure(result.error)
+            else:
+                try:
+                    return receipt(result)
+                except Exception:
+                    failure = WriteError("malformed", "unknown")
+        if attachments:
+            failure.stage = "attach"
+            if len(attachments) == 1:
+                (failure.upload_id,) = attachments
         raise failure
 
 
