@@ -234,7 +234,8 @@ class Reader:
         except (ValueError, RecursionError):
             pass
         else:
-            if schema._matches(source_id):
+            # get_data_source already validated the exact spelling sent.
+            if schema._matches(str.__str__(source_id)):
                 return schema
         raise _responses.malformed("Invalid or mismatched data source schema.")
 
@@ -244,6 +245,13 @@ class Reader:
         page_id = _checks.object_id(page_id, "page_id", self._token)
         response = self._send(partial(self._sdk.pages.retrieve, page_id))
         return _responses.single(response, "page")
+
+    def get_block(self, block_id: str) -> dict[str, Any]:
+        """Retrieve a single raw block, checking its identity and type envelope."""
+        self._ensure_open()
+        target = _checks.object_id(block_id, "block_id", self._token)
+        response = self._send(partial(self._sdk.blocks.retrieve, target))
+        return _responses.block(response, self._token, target=target)
 
     def get_document(
         self,

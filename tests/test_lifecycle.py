@@ -31,12 +31,59 @@ ALL_READS = {
     "get_database": lambda r: r.get_database(DATABASE_ID),
     "get_data_source": lambda r: r.get_data_source(DATA_SOURCE_ID),
     "get_page": lambda r: r.get_page(PAGE_ID),
+    "get_block": lambda r: r.get_block(BLOCK_ID),
     "get_document": lambda r: r.get_document(PAGE_ID),
     "query_pages": lambda r: r.query_pages(DATA_SOURCE_ID),
     "iter_block_children": lambda r: r.iter_block_children(BLOCK_ID),
     "iter_property_items": lambda r: r.iter_property_items(PAGE_ID, "title"),
     "enter": lambda r: r.__enter__(),
 }
+
+
+def test_reader_schema_uses_requested_uuid(make_reader, notion):
+    class SourceID(str):
+        def replace(self, *args, **kwargs):
+            return PAGE_ID.replace("-", "")
+
+        def lower(self):
+            return PAGE_ID
+
+    source = {"object": "data_source", "id": DATA_SOURCE_ID, "properties": {}}
+    path = f"/v1/data_sources/{DATA_SOURCE_ID}"
+    notion.add("GET", path, ok(source), ok(source))
+    reader = make_reader()
+    reader.get_schema(DATA_SOURCE_ID)
+    reader.get_schema(SourceID(DATA_SOURCE_ID))
+
+
+def test_document_uses_checked_uuid(make_reader, notion):
+    class PageID(str):
+        def replace(self, *args, **kwargs):
+            return BLOCK_ID.replace("-", "")
+
+    item = {
+        "object": "page",
+        "id": PAGE_ID,
+        "properties": {},
+        "last_edited_time": "2026-12-01T00:00:00.000Z",
+        "archived": False,
+        "in_trash": False,
+    }
+    notion.add("GET", f"/v1/pages/{PAGE_ID}", ok(item), ok(item))
+    notion.add("GET", f"/v1/blocks/{PAGE_ID}/children", ok(listing([])))
+    assert make_reader().get_document(PageID(PAGE_ID)).page_id == PAGE_ID
+
+
+def test_reader_property_path_uses_checked_spelling(make_reader, notion):
+    class PropertyID(str):
+        def __format__(self, spec):
+            return "other"
+
+    path = f"/v1/pages/{PAGE_ID}/properties/"
+    notion.add("GET", path + "title", ok(listing([])))
+    notion.add("GET", path + "other", ok(listing([])))
+    assert not list(make_reader().iter_property_items(PAGE_ID, PropertyID("title")))
+    assert notion.requests[0].url.path == path + "title"
 
 
 class RecordingClient(httpx.Client):

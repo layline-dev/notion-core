@@ -2,12 +2,13 @@
 
 import contextlib
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from types import TracebackType
 from typing import Any, Literal
 from uuid import UUID
 
 from notion_core import _checks, _failures, _reader, _responses
+from notion_core import _write_payloads as _payloads
 from notion_core._errors import Kind, ReadError
 
 __all__ = ["WriteError", "Writer", "open_writer"]
@@ -60,29 +61,32 @@ def _failure(error: ReadError) -> WriteError:
 def _parent(parent: Mapping[str, str], token: str) -> dict[str, str]:
     if not isinstance(parent, Mapping):
         raise ValueError
-    target = dict(parent)
-    (key,) = target
-    if key not in ("page_id", "data_source_id"):
+    ((raw_key, uid),) = parent.items()
+    supported = ("page_id", "data_source_id")
+    key = _payloads._bounded_string(raw_key, max(map(len, supported)))
+    if key not in supported:
         raise ValueError
-    _checks.object_id(target[key], key, token)
-    return target
+    return {key: _checks.object_id(uid, key, token)}
 
 
-def _properties(properties: Mapping[str, Any]) -> dict[str, Any]:
+def _properties(
+    properties: Mapping[str, Any], *, bounded: bool = False
+) -> dict[str, Any]:
     if not isinstance(properties, Mapping):
         raise ValueError
-    values = dict(properties)
-    if not all(
-        isinstance(k, str) and k.strip() and isinstance(v, Mapping)
-        for k, v in values.items()
-    ):
-        raise ValueError
-    # Snapshot before pacing. Reject encoding failures and colliding keys
-    # here, not inside the SDK where delivery could be ambiguous.
-    encoded = json.dumps(values, ensure_ascii=False, allow_nan=False).encode()
-    snapshot: dict[str, Any] = json.loads(
-        encoded, object_pairs_hook=_checks._unique_keys
-    )
+    # Snapshot before pacing. For content requests, bound the input while
+    # consuming it rather than first collecting every caller-supplied key.
+    if bounded:
+        snapshot: dict[str, Any] = _payloads._snapshot(properties)
+    else:
+        values = dict(properties)
+        if not all(
+            isinstance(k, str) and str.strip(k) and isinstance(v, Mapping)
+            for k, v in values.items()
+        ):
+            raise ValueError
+        encoded = json.dumps(values, ensure_ascii=False, allow_nan=False).encode()
+        snapshot = json.loads(encoded, object_pairs_hook=_checks._unique_keys)
     return snapshot
 
 
@@ -170,18 +174,47 @@ class Writer:
         raise WriteError("cleanup", "unknown")
 
     def create_page(
-        self, *, parent: Mapping[str, str], raw_properties: Mapping[str, Any]
+        self,
+        *,
+        parent: Mapping[str, str],
+        raw_properties: Mapping[str, Any],
+        children: Sequence[Mapping[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        """POST once to create a page and return its raw Notion JSON object."""
+        """POST once, optionally with initial children. Never split a request."""
         session = self._session
         self._ensure_open()
         try:
             target = _parent(parent, session._token)
-            properties = _properties(raw_properties)
+            body: dict[str, Any] = {
+                "parent": target,
+                "properties": _properties(raw_properties, bounded=children is not None),
+            }
+            if children is not None:
+                body["children"] = _payloads.children(children)
+                _payloads.check_size(body)
         except Exception:
             failure = WriteError("invalid", "not_sent")
         else:
-            return self._write(target, properties)
+
+            def receipt(result: object) -> dict[str, Any]:
+                page = _page(result, target, session._token)
+                if "children" in body:
+                    _responses.check_terminal(page)
+                    # _page already checks the expected ID and any type or
+                    # database ID. Content creates also require a unique parent.
+                    (key,) = target
+                    allowed = {key, "type"}
+                    if key == "data_source_id":
+                        allowed.add("database_id")
+                    if (
+                        "parent" not in page
+                        or set(page["parent"]) - allowed
+                        or UUID(page["id"]) == UUID(target[key])
+                    ):
+                        raise ValueError
+                return page
+
+            return self._write(lambda: session._sdk.pages.create(**body), receipt)
         # Raise outside handlers: exception context can contain caller data.
         raise failure
 
@@ -198,19 +231,108 @@ class Writer:
         except Exception:
             failure = WriteError("invalid", "not_sent")
         else:
-            return self._write(target, properties)
+            session = self._session
+            return self._write(
+                lambda: session._sdk.pages.update(
+                    page_id=target, properties=properties
+                ),
+                lambda result: _page(result, target, session._token),
+            )
+        raise failure
+
+    def append_children(
+        self,
+        parent_id: str,
+        *,
+        children: Sequence[Mapping[str, Any]],
+        after: str | None = None,
+    ) -> dict[str, Any]:
+        """Append one ordered batch, optionally after a sibling."""
+        self._ensure_open()
+        session = self._session
+        try:
+            target = _checks.object_id(parent_id, "parent_id", session._token)
+            items = _payloads.children(children)
+            body: dict[str, Any] = {"children": items}
+            if after is not None:
+                after = _checks.object_id(after, "after", session._token)
+                if UUID(after) == UUID(target):
+                    raise ValueError
+                version = session._settings.notion_version
+                if version == "2025-09-03":
+                    body["after"] = after
+                elif version == "2026-12-01":
+                    body["position"] = {
+                        "type": "after_block",
+                        "after_block": {"id": after},
+                    }
+                else:
+                    raise ValueError
+            _payloads.check_size(body)
+        except Exception:
+            failure = WriteError("invalid", "not_sent")
+        else:
+            return self._write(
+                lambda: session._sdk.blocks.children.append(target, **body),
+                lambda result: _responses.appended(
+                    result, session._token, target, items, after
+                ),
+            )
+        raise failure
+
+    def update_block(
+        self, block_id: str, *, raw_block: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """Patch only the supplied content fields of one block."""
+        self._ensure_open()
+        session = self._session
+        try:
+            target = _checks.object_id(block_id, "block_id", session._token)
+            body = _payloads.update(raw_block)
+            (kind,) = body
+        except Exception:
+            failure = WriteError("invalid", "not_sent")
+        else:
+            return self._write(
+                lambda: session._sdk.blocks.update(target, **body),
+                lambda result: _responses.block(
+                    result, session._token, target=target, expected=kind
+                ),
+            )
+        raise failure
+
+    def set_page_in_trash(self, page_id: str, *, in_trash: bool) -> dict[str, Any]:
+        """Trash or restore a page, requiring confirmation of the requested state."""
+        self._ensure_open()
+        session = self._session
+        try:
+            target = _checks.object_id(page_id, "page_id", session._token)
+            if type(in_trash) is not bool:
+                raise ValueError
+        except Exception:
+            failure = WriteError("invalid", "not_sent")
+        else:
+
+            def receipt(result: object) -> dict[str, Any]:
+                page = _page(result, target, session._token)
+                _responses.check_terminal(page)
+                if (
+                    page.get("in_trash") is not in_trash
+                    or page.get("archived", in_trash) is not in_trash
+                ):
+                    raise ValueError
+                return page
+
+            return self._write(
+                lambda: session._sdk.pages.update(page_id=target, in_trash=in_trash),
+                receipt,
+            )
         raise failure
 
     def _write(
-        self, target: dict[str, str] | str, properties: dict[str, Any]
+        self, send: Callable[[], object], receipt: Callable[[object], dict[str, Any]]
     ) -> dict[str, Any]:
         session = self._session
-
-        def send() -> object:
-            pages = session._sdk.pages
-            if isinstance(target, str):
-                return pages.update(page_id=target, properties=properties)
-            return pages.create(parent=target, properties=properties)
 
         outcome: _Outcome = "not_sent"
         try:
@@ -224,8 +346,8 @@ class Writer:
             if isinstance(result, _failures.Failure):
                 raise _failure(result.error)
             try:
-                return _page(result, target, session._token)
-            except (ReadError, ValueError):
+                return receipt(result)
+            except Exception:
                 failure = WriteError("malformed", "unknown")
         raise failure
 

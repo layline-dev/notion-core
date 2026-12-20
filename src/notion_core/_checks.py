@@ -60,6 +60,8 @@ def is_object_id(value: object) -> TypeGuard[str]:
 def object_id(value: object, name: str, token: str) -> str:
     if not is_object_id(value):
         raise invalid(f"{name} must be a Notion ID: 32 hex digits, dashes optional.")
+    # Keep the matched spelling, not subclass hooks used by UUID or SDK paths.
+    value = str.__str__(value)
     if holds_token(value, token):
         raise invalid(f"{name} must not contain the token.")
     return value
@@ -71,6 +73,7 @@ def property_id(value: object, token: str | None) -> str:
             "property_id must be a property ID as Notion returns it, "
             "percent-encoded where needed."
         )
+    value = str.__str__(value)
     if token is not None and holds_token(value, token):
         raise invalid("property_id must not contain the token.")
     decoded = unquote(value)
@@ -154,13 +157,13 @@ def query_body(filter: object, sorts: object) -> dict[str, Any]:
 def token(value: object) -> str:
     if not isinstance(value, str) or not _TOKEN.fullmatch(value):
         raise invalid("token must be a non-empty string of printable ASCII.")
-    return value
+    return str.__str__(value)
 
 
 def notion_version(value: object) -> str:
     if not isinstance(value, str) or not _NOTION_VERSION.fullmatch(value):
         raise invalid("notion_version must be a date such as '2025-09-03'.")
-    return value
+    return str.__str__(value)
 
 
 def _seconds(value: object, *, low: float, allow_low: bool) -> float | None:

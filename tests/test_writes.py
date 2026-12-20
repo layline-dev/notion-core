@@ -46,6 +46,9 @@ def test_public_surface() -> None:
     assert not hasattr(notion_core.Reader, "update_page_properties")
     assert {n for n in dir(Writer) if not n.startswith("_")} == {
         "close",
+        "append_children",
+        "update_block",
+        "set_page_in_trash",
         "create_page",
         "update_page_properties",
     }
@@ -60,7 +63,10 @@ def test_public_surface() -> None:
             "min_interval_seconds",
         }
     params = inspect.signature(Writer.create_page).parameters
-    assert list(params) == ["self", "parent", "raw_properties"]
+    assert list(params) == ["self", "parent", "raw_properties", "children"]
+    assert params["children"].default is None
+    for name in ("append_children", "update_block", "set_page_in_trash"):
+        assert not hasattr(notion_core.Reader, name)
     assert all(
         params[k].kind == inspect.Parameter.KEYWORD_ONLY for k in list(params)[1:]
     )

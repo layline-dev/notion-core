@@ -9,7 +9,8 @@ pagination and completion markers, opt-in retries with backoff, request
 pacing, and one exception type with a stable `kind`. Raw methods return
 Notion's JSON as plain dicts. Schema inspection and conversion are opt-in.
 
-A separate writer creates pages and updates page properties without retries.
+A separate writer creates pages, updates properties, appends and edits native
+blocks, and trashes or restores pages without retries.
 Use notion-client directly for other writes, async, or endpoints this
 library does not cover.
 
@@ -158,6 +159,35 @@ schema compatibility. `notion_version` (default `2025-09-03`),
 Environment proxies are disabled. Use one writer per thread; `close()` is
 idempotent.
 
+## Native content
+
+```python
+from notion_core import blocks
+
+children = [
+    blocks.heading("Notes"),
+    blocks.paragraph(
+        [
+            blocks.text("See "),
+            blocks.text("details", bold=True, link="https://example.org"),
+        ]
+    ),
+]
+with open_writer(token=os.environ["NOTION_TOKEN"]) as writer:
+    receipt = writer.append_children(page_id, children=children)
+    block_id = receipt["results"][0]["id"]
+    writer.update_block(
+        block_id, raw_block={"heading_2": {"rich_text": [blocks.text("Summary")]}}
+    )
+```
+
+For a new page pass `children=children` to `create_page` instead. These
+calls never split content or retry. To trash or restore a page use
+`writer.set_page_in_trash(page_id, in_trash=True)` or `False`. After an
+uncertain write reconcile separately with `reader.get_block(block_id)`,
+`iter_block_children` or `get_page`; never automatically replay a mutation.
+See [native content limits and positioning](docs/reference.md#native-content).
+
 ## Updating page properties
 
 With update access, supply only the properties to change:
@@ -231,6 +261,7 @@ documented error code, such as `object_not_found`, or `None`) and
 | `get_data_source(data_source_id)` | The data source object, with its property schema |
 | `get_schema(source_id)` | A checked `Schema` snapshot of one data source |
 | `get_page(page_id)` | The page object |
+| `get_block(block_id)` | A single block with matching identity |
 | `get_document(page_id, *, allow_partial=False, max_depth=32, max_blocks=5000, max_requests=200)` | One detached `Document` with native properties and nested blocks |
 | `query_pages(data_source_id, *, filter=None, sorts=None)` | An iterator over the matching pages. `filter` and `sorts` are copied when you call it |
 | `iter_block_children(block_id, *, page_size=100)` | An iterator over the direct children of a block or page. It does not recurse |
@@ -275,6 +306,8 @@ Python 3.11 to 3.14, notion-client 3.1 and later 3.x, httpx 0.28.1 and later
   `__version__` at the package root;
 - `Block` and `DocumentIssue` in `notion_core.document`;
 - `validate`, `encode`, `decode` and `DateRange` in `notion_core.values`;
+- `text`, `paragraph`, `heading`, `bulleted_item`, `numbered_item`, `to_do`,
+  `quote` and `divider` in `notion_core.blocks`;
 - `open_writer`, `Writer` (as a type) and `WriteError` in `notion_core.writes`.
 
 Modules starting with `_` are internal. Before 1.0 a minor
