@@ -9,8 +9,9 @@ pagination and completion markers, opt-in retries with backoff, request
 pacing, and one exception type with a stable `kind`. Raw methods return
 Notion's JSON as plain dicts. Schema inspection and conversion are opt-in.
 
-A separate writer creates pages, updates properties, appends and edits native
-blocks, uploads and attaches files, and trashes or restores pages without retries.
+A separate writer creates pages and databases, creates and updates views,
+updates properties, appends and edits native blocks, uploads and attaches
+files, and trashes or restores pages without retries.
 Use notion-client directly for other writes, async, or endpoints this
 library does not cover.
 
@@ -80,7 +81,8 @@ from notion_core import open_reader
 token = os.environ["NOTION_TOKEN"]
 with open_reader(token=token, max_attempts=3, min_interval_seconds=0.35) as reader:
     database = reader.get_database(os.environ["NOTION_DATABASE_ID"])
-    data_source_id = database["data_sources"][0]["id"]
+    (source,) = database["data_sources"]  # Stop unless there is exactly one.
+    data_source_id = source["id"]
     done = {"property": "Status", "status": {"equals": "Done"}}
     for page in reader.query_pages(data_source_id, filter=done):
         print(page["id"])
@@ -98,6 +100,51 @@ a later batch fails (a malformed or incomplete answer, or a rate limit after
 the last attempt), the items of earlier batches have already been yielded.
 If you need all or nothing, collect the items first and act on them only
 when the iterator has finished.
+
+## Creating a database and inspecting its views
+
+Supply the initial schema at creation. Keep the database ID for view inventory
+and the source ID for schema, templates and pages. Save the receipt before
+further requests; a later read failure is not a reason to repeat the POST.
+
+```python
+from notion_core.writes import open_writer
+
+with open_writer(token=token) as writer:
+    receipt = writer.create_database(
+        parent_page_id=parent_page_id,
+        title=title,
+        initial_data_source={"properties": {"Name": {"title": {}}}},
+    )
+
+(source,) = receipt["data_sources"]
+with open_reader(token=token) as reader:
+    schema = reader.get_schema(source["id"])
+    templates = list(reader.iter_templates(source["id"]))
+    refs = list(reader.iter_views(receipt["id"]))
+    views = [reader.get_view(ref["id"]) for ref in refs]
+```
+
+Check the source's parent, view parent and source, and property IDs before
+writing. Reuse a matching initial table rather than creating a duplicate.
+Renaming a view needs no configuration. If you supply one, boards require
+`group_by`, tables may include it, and timelines require `date_property_id`
+instead. For example, given a verified table ID and an explicitly chosen
+template ID:
+
+```python
+with open_writer(token=token) as writer:
+    updated = writer.update_view(table_id, raw_changes={"name": table_name})
+    created = writer.create_page(
+        parent={"data_source_id": source["id"]},
+        raw_properties={},
+        template_id=template_id,
+    )
+```
+
+Choose a template or initial children, never both. A template-created page can
+be blank while Notion applies the template. Check it later; don't recreate it.
+See the [provisioning reference](docs/reference.md#provisioning) for limits.
 
 ## Working with property values
 
@@ -296,6 +343,9 @@ documented error code, such as `object_not_found`, or `None`) and
 | Method | Returns |
 |---|---|
 | `get_database(database_id)` | The database object |
+| `iter_templates(data_source_id)` | Template metadata, without selecting a default |
+| `iter_views(database_id)` | View references, without expansion |
+| `get_view(view_id)` | One view, possibly partial |
 | `get_data_source(data_source_id)` | The data source object, with its property schema |
 | `get_schema(source_id)` | A checked `Schema` snapshot of one data source |
 | `get_page(page_id)` | The page object |

@@ -297,6 +297,198 @@ assert [(r.method, r.url.path) for r in seen] == [
 ]
 assert b"fixture" in seen[1].content
 
+# Rehearse a dependency and a lost response. The journal belongs to the
+# caller; the library never infers the next step from a receipt.
+root_id, first_id, second_id, second_db, table_id, template_id = (
+    digit * 32 for digit in "234567"
+)
+page_scope = {"type": "page_id", "page_id": root_id}
+first = {
+    "object": "database",
+    "id": DATABASE_ID,
+    "parent": page_scope,
+    "data_sources": [{"id": first_id, "name": "Projects"}],
+}
+second = {
+    "object": "database",
+    "id": second_db,
+    "parent": page_scope,
+    "data_sources": [{"id": second_id, "name": "Tasks"}],
+}
+first_scope = {"type": "database_id", "database_id": DATABASE_ID}
+second_scope = {"type": "database_id", "database_id": second_db}
+name_field = {"id": "title", "type": "title", "title": {}}
+forward = {"data_source_id": first_id, "type": "single_property", "single_property": {}}
+projects = {
+    "object": "data_source",
+    "id": first_id,
+    "parent": first_scope,
+    "properties": {"Name": name_field},
+}
+tasks = {
+    "object": "data_source",
+    "id": second_id,
+    "parent": second_scope,
+    "properties": {
+        "Name": name_field,
+        "Project": {"id": "r%3A", "type": "relation", "relation": forward},
+    },
+}
+table_ref = {"object": "view", "id": table_id}
+table = table_ref | {
+    "name": "All",
+    "type": "table",
+    "parent": first_scope,
+    "data_source_id": first_id,
+}
+choice = {"id": template_id, "name": "Brief", "is_default": False}
+blank = {
+    "object": "page",
+    "id": "8" * 32,
+    "parent": {"data_source_id": first_id},
+    "properties": {},
+}
+replies = [
+    ("POST", "/v1/databases", first),
+    ("GET", f"/v1/databases/{DATABASE_ID}", first),
+    ("GET", f"/v1/data_sources/{first_id}", projects),
+    (
+        "GET",
+        f"/v1/data_sources/{first_id}/templates",
+        {"templates": [choice], "has_more": False, "next_cursor": None},
+    ),
+    (
+        "GET",
+        "/v1/views",
+        envelope | {"type": "view", "view": {}, "results": [table_ref]},
+    ),
+    ("GET", f"/v1/views/{table_id}", table),
+    ("PATCH", f"/v1/views/{table_id}", table | {"name": "Index"}),
+    ("POST", "/v1/pages", blank),
+    ("GET", f"/v1/pages/{blank['id']}", blank),
+    ("POST", "/v1/databases", second),
+    ("GET", f"/v1/databases/{second_db}", second),
+    ("GET", f"/v1/data_sources/{second_id}", tasks),
+    ("POST", "/v1/views", None),
+]
+seen.clear()
+
+
+def provision_answer(request: httpx.Request) -> httpx.Response:
+    seen.append(request)
+    _, _, reply = replies[len(seen) - 1]
+    if reply is None:
+        raise httpx.ReadTimeout("lost receipt")
+    return httpx.Response(200, json=reply)
+
+
+def inspect_source(
+    r: notion_core.Reader, receipt: dict[str, Any]
+) -> notion_core.Schema:
+    container = r.get_database(receipt["id"])
+    assert container["id"] == receipt["id"] and container["parent"] == page_scope
+    (initial,) = receipt["data_sources"]
+    (match,) = [s for s in container["data_sources"] if s["id"] == initial["id"]]
+    snapshot = r.get_schema(match["id"])
+    assert snapshot.raw["parent"] == {
+        "type": "database_id",
+        "database_id": container["id"],
+    }
+    assert snapshot.by_id("title").type == "title"
+    return snapshot
+
+
+def rehearse(r: notion_core.Reader, w: Writer) -> dict[str, Any]:
+    receipts = []
+    base = {"Name": {"title": {}}}
+    container = w.create_database(
+        parent_page_id=root_id,
+        title="Projects",
+        initial_data_source={"properties": base},
+    )
+    receipts.append(container)
+    project = inspect_source(r, container)
+    templates = list(r.iter_templates(project.source_id))
+    (selected,) = [t for t in templates if t["id"] == template_id]
+    (ref,) = list(r.iter_views(container["id"]))
+    existing = r.get_view(ref["id"])
+    assert existing["parent"] == first_scope and existing["type"] == "table"
+    assert existing["data_source_id"] == project.source_id
+    receipts.append(w.update_view(existing["id"], raw_changes={"name": "Index"}))
+    accepted = w.create_page(
+        parent={"data_source_id": project.source_id},
+        raw_properties={},
+        template_id=selected["id"],
+    )
+    receipts.append(accepted)
+    observed = r.get_page(accepted["id"])
+    assert observed["id"] == accepted["id"] and observed["properties"] == {}
+    link = {
+        "data_source_id": project.source_id,
+        "type": "single_property",
+        "single_property": {},
+    }
+    dependent = w.create_database(
+        parent_page_id=root_id,
+        title="Tasks",
+        initial_data_source={"properties": base | {"Project": {"relation": link}}},
+    )
+    receipts.append(dependent)
+    task = inspect_source(r, dependent)
+    relation = task.by_name("Project")
+    assert relation.type == "relation" and relation.config == link
+    assert task.by_id(relation.id).name == "Project"
+    intent = {
+        "name": "Links",
+        "type": "table",
+        "configuration": {
+            "type": "table",
+            "properties": [{"property_id": relation.id, "visible": True}],
+        },
+    }
+    try:
+        w.create_view(
+            database_id=dependent["id"], data_source_id=task.source_id, raw_view=intent
+        )
+    except WriteError as exc:
+        assert exc.outcome == "unknown" and exc.kind == "transient"
+        return {
+            "receipts": receipts,
+            "initial_view": existing,
+            "templates": templates,
+            "template_application": "unverified",
+            "relation": relation.raw,
+            "interrupted": {
+                "operation": "create_view",
+                "outcome": exc.outcome,
+                "source": task.source_id,
+                "intent": intent,
+            },
+        }
+    raise AssertionError("expected an uncertain creation")
+
+
+runtime = _reader._Runtime(transport=httpx.MockTransport(provision_answer))
+with (
+    mock.patch.object(_reader, "_runtime", lambda: runtime),
+    open_writer(token=TOKEN) as writer,
+    notion_core.open_reader(token=TOKEN) as reader,
+):
+    journal = rehearse(reader, writer)
+assert journal["interrupted"]["outcome"] == "unknown"
+assert journal["receipts"] == [first, table | {"name": "Index"}, blank, second]
+assert journal["relation"]["id"] == "r%3A"
+assert [(r.method, r.url.path) for r in seen] == [(m, p) for m, p, _ in replies]
+assert dict(seen[4].url.params) == {"database_id": DATABASE_ID}
+assert json.loads(seen[6].content) == {"name": "Index"}
+assert json.loads(seen[9].content)["initial_data_source"]["properties"]["Project"] == {
+    "relation": forward
+}
+assert json.loads(seen[-1].content) == journal["interrupted"]["intent"] | {
+    "database_id": second_db,
+    "data_source_id": second_id,
+}
+
 # The guard itself, so a broken guard cannot pass silently.
 try:
     socket.create_connection(("127.0.0.1", 9))

@@ -69,17 +69,18 @@ reader does not inspect them for secrets.
 Each answer is checked before anything in it is returned.
 
 - A single object must be a JSON object whose `object` is `database`,
-  `data_source`, `page`, `file_upload` or `block`, as asked for.
+  `data_source`, `page`, `view`, `file_upload` or `block`, as asked for.
 - Terminal responses require `has_more` absent or exactly false, and
   `next_cursor`, `next_url` and `incomplete_reason` absent or null. This
-  applies to `get_block`, `update_block`, `set_page_in_trash`, creation with
-  children, the append envelope and each appended block, upload receipts,
+  applies to view details and references, database and view creation, view
+  updates, `get_block`, `update_block`, `set_page_in_trash`, creation with
+  children or a template, the append envelope and each appended block, upload receipts,
   `get_file_upload`, `update_page_cover`, page creates and property updates
   that attach uploads, and a `files` property returned as a single
   `property_item` rather than a paginated list.
-- Every paginated read batch must have `object` `"list"`, a `results` array and a
-  boolean `has_more`. Each item must be an object of the endpoint's type:
-  `block` for block children, `property_item` for property items, and
+- Except for template inventory, paginated reads require `object` `"list"`,
+  a `results` array and a boolean `has_more`. Items have the endpoint's type:
+  `view` for view inventory, `block` for block children, `property_item` for property items, and
   `page` for queries. A query can also return data sources (notion-client
   3.1 describes the endpoint as returning "a list of Pages and/or Data
   Sources"); those are skipped. Any other item, including one whose
@@ -95,8 +96,8 @@ Each answer is checked before anything in it is returned.
   of `"incomplete"` raises `ReadError` with kind `incomplete`; other invalid
   statuses are `malformed`. On writes, an incomplete or invalid receipt
   raises `WriteError` with kind `malformed` and outcome `unknown` because
-  the mutation may have succeeded. Paginated reads do not check
-  nested objects. Appends also check each returned block's `request_status`.
+  the mutation may have succeeded. View inventories also check each view's
+  status. Appends check each returned block's `request_status`.
   Document snapshots add the checks described below.
 - `iter_property_items` accepts a single `property_item` as the first
   answer, for properties that are not paginated. A later page must be a
@@ -169,6 +170,74 @@ files: httpx's proxy variables, `SSL_CERT_FILE` and `SSL_CERT_DIR` are
 ignored, and certificates are verified against the certifi bundle httpx
 uses. `trust_env=True` lets httpx read them.
 
+## Provisioning
+
+`Writer.create_database(*, parent_page_id, title, initial_data_source)`
+creates a non-inline database below a page. The title is one nonblank text
+span. Supply only `properties`, a nonempty mapping of names to native
+creation definitions. The terminal receipt must identify the requested page,
+a distinct database and exactly one distinct source (`id`, `name`). This
+rule applies to creation, not to existing databases: select an existing
+source by verified identity, never by position. Check the database ID,
+parent and source inventory with `get_database`, and the source's ID and
+parent with `get_data_source` or `get_schema(...).raw` before relying on them.
+
+Create the target source before defining a dependent relation. Under
+`relation`, supply its `data_source_id`, `type` (`single_property` or
+`dual_property`) and the matching empty object. A dual relation can affect
+the target. Inspect the returned schema separately: compare the direction,
+target and, for a reciprocal relation, `dual_property.synced_property_id`
+against the other schema. Keep exact property IDs, not display names.
+There is no standalone source creation, migration, replacement or repair.
+
+`iter_templates(data_source_id)` reads the `templates` array (`id`, `name`,
+`is_default`), not `results`; no `object` marker is required. No template is
+selected automatically. Pass `template_id` to `create_page` only with a
+`data_source_id` parent and no `children`. The terminal page receipt must
+identify that source and a new page distinct from the source and template.
+It confirms neither template membership nor completion. Application is
+asynchronous: a blank page is not a failed create. Inspect `get_page` or
+`get_document` later if needed. There is no polling or template authoring.
+
+`iter_views(database_id)` yields raw references (`object: view`, `id`) from
+`type: view` lists with a `view` object. Neither inventory expands items.
+Both require `has_more` and `next_cursor` (null at the end) and follow
+nonblank cursors even through empty batches. Finish iteration before acting.
+`get_view(view_id)` checks a terminal view's ID, database parent and layout.
+Partial views can omit name and source. Dashboards can have a null source.
+Do not treat missing data as proof of a match.
+
+- `Writer.create_view(*, database_id, data_source_id, raw_view)` requires
+  `name` and `type` (`table`, `board` or `timeline`). The receipt must match
+  both IDs and layout; a partial receipt without source leaves outcome unknown.
+- `Writer.update_view(view_id, *, raw_changes)` sends only the settings you
+  supply: `name`, `filter`, `sorts`, `configuration`. The last three are
+  optional on creation too. No null top-level fields, layout switch,
+  reparenting, dashboard placement or implicit container creation. The
+  response must identify the requested view; it may be partial. Only `table`,
+  `board` and `timeline` views are supported, even for a name-only PATCH.
+  Verify the view's scope and layout before dispatch. The writer does not
+  read or merge the view implicitly or guarantee remote preservation.
+- Use native property or timestamp filters (including `and`/`or`), sorts
+  with `property` and `direction` (`ascending`/`descending`), and configuration
+  with matching `type`. A name-only patch needs no configuration.
+- In a supplied configuration, `group_by` is optional for a table and required
+  for a board. A timeline requires `date_property_id` and rejects `group_by`.
+  For status grouping, supply `type: status`, `property_id`, `group_by: option`
+  and a `sort` object such as `{"type": "manual"}`. Its `type` may also be
+  `ascending` or `descending`. `hide_empty_groups` is an optional boolean.
+- Optional `properties` entries pair `property_id` with boolean `visible`.
+  Column IDs must be unique after one percent decode (`A%2Fb` and `A%2fb`
+  identify the same column). Core sends IDs unchanged. Pass them as returned
+  and verify membership and types with `schema.by_id()`; Core doesn't check
+  the whole DSL.
+
+These operations return raw dicts. New write payloads are copied and checked
+against the 500,000-byte limit before pacing. As with other writes, record
+receipts and unknown outcomes separately; never replay an uncertain operation.
+A successful response does not establish permissions, membership, saved
+settings or business correctness. All comparisons and next steps are yours.
+
 ## Page creation
 
 `Reader` remains read-only. The separate `notion_core.writes` module offers
@@ -192,12 +261,12 @@ Builders copy and validate each span's fields, including annotations, without
 retaining caller-owned mappings. Invalid inputs raise `ValueError`. No Markdown
 or automatic splitting.
 
-- `Writer.create_page(*, parent, raw_properties, children=None)` omits
+- `Writer.create_page(*, parent, raw_properties, children=None, template_id=None)` omits
   children for `None`. Otherwise the children go in the same POST and the
   response must identify the parent. With children or a Files upload, the
   new page ID must differ from the requested page or data source UUID. An
   echoed parent must be unambiguous; only a data source parent may include
-  `database_id`. Without children the echo remains optional. These checks
+  `database_id`. Without children or a template the echo remains optional. These checks
   do not prove that child content or attachments were saved.
 - `Writer.append_children(parent_id, *, children, after=None)` sends one
   ordered PATCH to `/v1/blocks/{parent_id}/children`. Omit `after` to append

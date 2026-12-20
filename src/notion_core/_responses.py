@@ -235,12 +235,18 @@ def batch(
         # missing one must not pass as `skip` when `skip` is None.
         elif not isinstance(kind, str) or kind != skip:
             raise malformed(f"Notion's list holds an item that is not a {item_type}.")
+    return items, _next_cursor(response, has_more, seen, token)
+
+
+def _next_cursor(
+    response: dict[str, Any], has_more: bool, seen: set[str], token: str
+) -> str | None:
     check_request_status(response)
     cursor = response.get("next_cursor")
     if not has_more:
         if cursor is not None:
             raise malformed("Notion's list ends but still has a next_cursor.")
-        return items, None
+        return None
     if not isinstance(cursor, str) or not cursor:
         raise malformed("Notion's list has more results but no next_cursor.")
     if not _encodable(cursor):
@@ -251,7 +257,157 @@ def batch(
     if holds_token(cursor, token):
         raise malformed("Notion's list has a next_cursor that holds the token.")
     seen.add(cursor)
-    return items, cursor
+    return cursor
+
+
+def _identity(value: object, token: str, expected: str | None = None) -> UUID:
+    if not is_object_id(value) or holds_token(value, token):
+        raise malformed("Invalid resource ID.")
+    uid = UUID(value)
+    if expected is not None and uid != UUID(expected):
+        raise malformed("Resource ID does not match the request.")
+    return uid
+
+
+def _parent(item: dict[str, Any], key: str, token: str, expected: str | None) -> UUID:
+    parent = item.get("parent")
+    if (
+        not isinstance(parent, dict)
+        or set(parent) != {"type", key}
+        or parent["type"] != key
+    ):
+        raise malformed("Missing or ambiguous resource parent.")
+    uid = _identity(parent[key], token, expected)
+    if key in item:
+        _identity(item[key], token, parent[key])
+    return uid
+
+
+def database_created(response: object, token: str, page_id: str) -> dict[str, Any]:
+    item = single(response, "database")
+    check_terminal(item)
+    database = _identity(item.get("id"), token)
+    page = _parent(item, "page_id", token, page_id)
+    sources = item.get("data_sources")
+    if not isinstance(sources, list) or len(sources) != 1:
+        raise malformed("Expected exactly one initial source.")
+    (source,) = sources
+    if not isinstance(source, dict) or not isinstance(source.get("name"), str):
+        raise malformed("Invalid initial source.")
+    if "database_id" in item:
+        _identity(item["database_id"], token, item["id"])
+    if source.get("object", "data_source") != "data_source":
+        raise malformed("Unexpected initial source type.")
+    uid = _identity(source.get("id"), token)
+    if "data_source_id" in source:
+        _identity(source["data_source_id"], token, source["id"])
+    if len({uid, database, page}) != 3:
+        raise malformed("Conflicting resource identities.")
+    if "parent" in source:
+        _parent(source, "database_id", token, item["id"])
+    if "database_id" in source:
+        _identity(source["database_id"], token, item["id"])
+    if "data_source_id" in item:
+        _identity(item["data_source_id"], token, source["id"])
+    return item
+
+
+def view(
+    response: object,
+    token: str,
+    *,
+    target: str | None = None,
+    database_id: str | None = None,
+    data_source_id: str | None = None,
+    layout: str | None = None,
+    reference: bool = False,
+    writing: bool = False,
+) -> dict[str, Any]:
+    item = single(response, "view")
+    check_terminal(item)
+    uid = _identity(item.get("id"), token, target)
+    if "view_id" in item:
+        _identity(item["view_id"], token, item["id"])
+    if reference and "parent" not in item:
+        database = _identity(database_id, token)
+        if "database_id" in item:
+            _identity(item["database_id"], token, database_id)
+    else:
+        database = _parent(item, "database_id", token, database_id)
+    kind = item.get("type")
+    if (
+        uid == database
+        or (layout is not None and kind != layout)
+        or (writing and kind not in ("table", "board", "timeline"))
+        or (
+            (not reference or "type" in item)
+            and (not isinstance(kind, str) or not kind.strip())
+        )
+        or ("name" in item and not isinstance(item["name"], str))
+    ):
+        raise malformed("Invalid view metadata.")
+    if kind == "dashboard":
+        if item.get("data_source_id") is not None:
+            raise malformed("Unexpected dashboard source.")
+    elif data_source_id is not None or "data_source_id" in item:
+        source = _identity(item.get("data_source_id"), token, data_source_id)
+        if source in (uid, database):
+            raise malformed("Conflicting view source.")
+    return item
+
+
+def inventory(
+    response: object,
+    token: str,
+    seen: set[str],
+    *,
+    database_id: str | None = None,
+    data_source_id: str | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]], str | None]:
+    if not isinstance(response, dict) or not isinstance(response.get("has_more"), bool):
+        raise malformed("Expected a paginated inventory.")
+    if (
+        "next_cursor" not in response
+        or response.get("incomplete_reason") is not None
+        or response.get("next_url") is not None
+    ):
+        raise malformed("Invalid inventory pagination.")
+    scope = "database_id" if database_id is not None else "data_source_id"
+    if scope in response:
+        _identity(response[scope], token, database_id or data_source_id)
+    cursor = _next_cursor(response, response["has_more"], seen, token)
+    if cursor is not None and not cursor.strip():
+        raise malformed("Blank inventory cursor.")
+    if database_id is not None:
+        if (
+            not is_object(response, "list")
+            or response.get("type") != "view"
+            or not isinstance(response.get("view"), dict)
+            or "templates" in response
+        ):
+            raise malformed("Expected a view list.")
+        items = response.get("results")
+    else:
+        if response.get("object", "list") != "list" or "results" in response:
+            raise malformed("Expected a template inventory.")
+        items = response.get("templates")
+    if not isinstance(items, list):
+        raise malformed("Missing inventory array.")
+    for item in items:
+        if database_id is not None:
+            view(item, token, database_id=database_id, reference=True)
+        else:
+            if (
+                not isinstance(item, dict)
+                or item.get("object", "template") != "template"
+                or not isinstance(item.get("name"), str)
+                or not isinstance(item.get("is_default"), bool)
+                or _identity(item.get("id"), token) == _identity(data_source_id, token)
+            ):
+                raise malformed("Invalid template reference.")
+            if "data_source_id" in item:
+                _identity(item["data_source_id"], token, data_source_id)
+    return response, items, cursor
 
 
 def _encodable(text: str) -> bool:

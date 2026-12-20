@@ -3,6 +3,7 @@
 import json
 from collections.abc import Iterator, Mapping, Sequence
 from typing import Any
+from uuid import UUID
 
 import httpx
 
@@ -173,7 +174,12 @@ def _content(kind: str, data: object, *, creating: bool) -> None:
         spans(data["rich_text"])
 
 
-def _snapshot(value: Mapping[str, Any] | Sequence[Any], *, native: bool = False) -> Any:
+def _snapshot(
+    value: Mapping[str, Any] | Sequence[Any],
+    *,
+    native: bool = False,
+    provisioning: bool = False,
+) -> Any:
     # Repeated references can expand exponentially. Stop while encoding,
     # before materializing or decoding the full tree. Use compact JSON here;
     # check_size still measures the final wrapped request with httpx.
@@ -229,7 +235,9 @@ def _snapshot(value: Mapping[str, Any] | Sequence[Any], *, native: bool = False)
                 if index:
                     emit(b",")
                 if not isinstance(key, str):
-                    if key is not None and not isinstance(key, (int, float)):
+                    if provisioning or (
+                        key is not None and not isinstance(key, (int, float))
+                    ):
                         raise ValueError
                     key = encoder.encode(key)
                 quoted(key)
@@ -255,7 +263,7 @@ def _snapshot(value: Mapping[str, Any] | Sequence[Any], *, native: bool = False)
             emit(b":")
             child = value[key]
             # Property values and block patches must be JSON objects.
-            if not isinstance(child, dict):
+            if not provisioning and not isinstance(child, dict):
                 raise ValueError
             visit(child)
         emit(b"}")
@@ -291,6 +299,17 @@ def _count(items: object, depth: int) -> int:
         if "children" in item[kind]:
             count += _count(item[kind]["children"], depth + 1)
     return count
+
+
+def template(
+    parent: dict[str, str], template_id: str, children: object, token: str
+) -> dict[str, str]:
+    if children is not None or "data_source_id" not in parent:
+        raise ValueError
+    uid = _checks.object_id(template_id, "template_id", token)
+    if UUID(uid) == UUID(parent["data_source_id"]):
+        raise ValueError
+    return {"type": "template_id", "template_id": uid}
 
 
 def children(values: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:

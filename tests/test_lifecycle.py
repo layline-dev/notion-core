@@ -72,7 +72,32 @@ def test_interrupted_stream(notion, monkeypatch, version):
 
 CHILDREN = f"/v1/blocks/{BLOCK_ID}/children"
 
+
+@pytest.mark.usefixtures("make_reader")
+def test_closed_provisioning_writer(notion):
+    with open_writer(token=TOKEN) as w:
+        for name in ("get_view", "iter_views", "iter_templates"):
+            assert not hasattr(w, name)
+    for call in (
+        lambda: w.create_database(
+            parent_page_id=PAGE_ID, title="", initial_data_source={}
+        ),
+        lambda: w.create_view(
+            database_id=DATABASE_ID, data_source_id=DATA_SOURCE_ID, raw_view={}
+        ),
+        lambda: w.update_view(BLOCK_ID, raw_changes={}),
+    ):
+        with pytest.raises(WriteError) as exc:
+            call()
+        assert (exc.value.kind, exc.value.outcome) == ("closed", "not_sent")
+    assert not notion.requests
+
+
 ALL_READS = {
+    "get_schema": lambda r: r.get_schema(DATA_SOURCE_ID),
+    "iter_templates": lambda r: r.iter_templates(DATA_SOURCE_ID),
+    "iter_views": lambda r: r.iter_views(DATABASE_ID),
+    "get_view": lambda r: r.get_view(BLOCK_ID),
     "get_database": lambda r: r.get_database(DATABASE_ID),
     "get_data_source": lambda r: r.get_data_source(DATA_SOURCE_ID),
     "get_page": lambda r: r.get_page(PAGE_ID),

@@ -18,6 +18,25 @@ def test_public_names() -> None:
         assert getattr(notion_core, name) is not None
 
 
+def test_reader_contract() -> None:
+    assert {n for n in dir(notion_core.Reader) if not n.startswith("_")} == {
+        "get_database",
+        "get_data_source",
+        "get_schema",
+        "get_page",
+        "get_block",
+        "get_document",
+        "get_file_upload",
+        "query_pages",
+        "iter_property_items",
+        "iter_block_children",
+        "iter_templates",
+        "iter_views",
+        "get_view",
+        "close",
+    }
+
+
 def test_version_matches_the_installed_metadata() -> None:
     assert notion_core.__version__ == metadata.version("notion-core")
 

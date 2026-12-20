@@ -69,6 +69,30 @@ def test_redacted(make_reader, notion, changes):
     assert exc.value.__context__ is None
 
 
+def test_relation_direction_and_reciprocal_identity():
+    target = "4" * 32
+    forward = prop(
+        "relation",
+        "P%2F",
+        data_source_id=target,
+        type="single_property",
+        single_property={},
+    )
+    before = Schema(source(Link=forward))
+    assert before.by_id("P%2F").config["single_property"] == {}
+    dual = prop(
+        "relation",
+        "P%2F",
+        data_source_id=target,
+        type="dual_property",
+        dual_property={"synced_property_id": "R%3A"},
+    )
+    after = Schema(source(Link=dual))
+    assert after.by_name("Link").config["dual_property"]["synced_property_id"] == "R%3A"
+    assert [c.kind for c in before.diff(after)] == ["config"]
+    assert after.by_id("P%2F").config["data_source_id"] == target
+
+
 def test_diff():
     old = Schema(
         source(
