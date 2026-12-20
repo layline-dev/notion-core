@@ -1,6 +1,6 @@
 # notion-core
 
-notion-core is a small, synchronous Python library for reading Notion data.
+notion-core is a synchronous Python library for reading and writing Notion data.
 
 It wraps the community-maintained
 [notion-client](https://github.com/ramnes/notion-sdk-py) SDK and adds what a
@@ -15,13 +15,30 @@ files, and trashes or restores pages without retries.
 Use notion-client directly for other writes, async, or endpoints this
 library does not cover.
 
-## Install
+## Install or upgrade from 0.1.0
+
+When 0.2.0 is available on PyPI, install or upgrade with:
 
 ```console
-pip install notion-core
+python -m pip install --upgrade notion-core==0.2.0
 ```
 
-For the reader, the integration behind your token needs read access only.
+Before publication or for offline verification, install the local wheel from
+its directory. Make sure the required dependencies are already installed,
+since `--no-index` prevents pip from fetching them from PyPI.
+
+```console
+python -m pip install --no-index --upgrade ./notion_core-0.2.0-py3-none-any.whl
+```
+
+Existing read signatures and the default `Notion-Version` (`2025-09-03`)
+are unchanged. The reader still needs only read access. One check is stricter:
+`iter_property_items()` raises `ReadError` before yielding a single Files item
+if it advertises more results or incomplete work.
+
+Upgrading does not migrate schemas or enable writes on the reader. Opt in
+with `open_writer` from `notion_core.writes`. If a write's outcome is
+`unknown`, verify the remote state rather than replaying the request.
 
 ## Quick start
 
