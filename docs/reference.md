@@ -24,7 +24,9 @@ IDs are checked when a method is called, before anything is sent:
 
 - Object IDs (database, data source, page, block) are UUIDs in ASCII hex,
   with or without dashes. Braces, `urn:uuid:` and path characters are
-  refused, so an ID can never add a path segment or a query.
+  refused, so an ID can never add a path segment or a query. Requests use
+  the validated string contents, preserving case and dash placement even
+  for string subclasses.
 - A property ID is the `id` of the property exactly as Notion returns it,
   often percent-encoded (`%3AUPa`). It may contain letters, digits,
   `-._~!$&'()*+,;=:@` and complete `%XX` escapes, and goes into the request
@@ -183,7 +185,9 @@ leaves the outcome `unknown`: the page may already exist.
 of explicit `text` spans. `divider()` takes no arguments. `text(content, *,
 link=None, bold=False, italic=False, strikethrough=False, underline=False,
 code=False, color=None)` accepts a URL string and native annotation colors.
-Invalid builder inputs raise `ValueError`. No Markdown or automatic splitting.
+Builders copy and validate each span's fields, including annotations, without
+retaining caller-owned mappings. Invalid inputs raise `ValueError`. No Markdown
+or automatic splitting.
 
 - `Writer.create_page(*, parent, raw_properties, children=None)` omits
   children for `None`. Otherwise the children go in the same POST; the
@@ -196,7 +200,11 @@ Invalid builder inputs raise `ValueError`. No Markdown or automatic splitting.
   `2026-12-01` sends `position: {type: after_block, after_block: {id: …}}`.
   Other revisions refuse positioning before dispatch. Returns the raw list
   envelope only after checking completion, count, ordered types, unique IDs
-  and matching page or block parent for every top-level result.
+  distinct from the parent and anchor, and a matching page or block parent
+  for every top-level result. If you sent
+  nested children, an explicit `has_children: false` on their top-level block
+  contradicts the request and is rejected as `malformed`/`unknown`. Neither
+  `true` nor an omitted flag proves the nested content was persisted.
 - `Writer.update_block(block_id, *, raw_block)` sends one PATCH with just
   one supported text block key, e.g. `{"to_do": {"checked": false}}`.
   Supply only changed fields (`rich_text`, `color`, or to-do `checked`).
@@ -208,14 +216,23 @@ Invalid builder inputs raise `ValueError`. No Markdown or automatic splitting.
   `in_trash` in one page PATCH on both revisions. The returned page ID and
   trash state must match; `archived`, if present, must agree.
 
+For `create_page` and `append_children`, each block in a `children` array
+may be a `Mapping[str, Any]`, including a read-only mapping or a nested
+child. The writer snapshots each block before advancing the iterator.
+This applies only to the block itself: its type-specific object, embedded
+rich-text objects and raw property values still require JSON objects (`dict`).
+
 Supply 1–100 blocks per children array, at most two levels and 1,000 total.
 Nest under the type-specific `children` of a paragraph, list item, quote or
-to-do. Each rich text array holds at most 100 text spans, each content or
-link at most 2,000 UTF-16 units. Content requests are capped at 500,000
-bytes using the SDK transport's JSON encoding, including properties and
-positioning. Nothing is chunked. Invalid inputs are `not_sent`; a malformed
-receipt means `unknown`. Use separate reads to reconcile identity, order,
-content or trash state before deciding how to proceed. Never retry blindly.
+to-do. Each `rich_text` array holds 0–100 text spans. Both limits count
+items actually yielded, not reported lengths or hints. The 101st item
+rejects the entire array; an interrupted sequence never sends a prefix.
+Span content and link URLs are limited to 2,000 UTF-16 units apiece.
+Content requests are capped at 500,000 bytes using the SDK transport's
+JSON encoding, including properties and positioning. Nothing is chunked.
+Invalid inputs are `not_sent`; a malformed receipt means `unknown`. Use
+separate reads to reconcile identity, order, content or trash state before
+deciding how to proceed. Never retry blindly.
 
 ## Page property updates
 

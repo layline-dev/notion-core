@@ -195,6 +195,25 @@ assert [json.loads(r.content) for r in seen[:-1]] == [
     {"in_trash": False},
 ]
 assert not seen[-1].content
+
+seen.clear()
+anchor = "5" * 32
+answers = iter([batch])
+runtime = _reader._Runtime(transport=httpx.MockTransport(content))
+with (
+    mock.patch.object(_reader, "_runtime", lambda: runtime),
+    open_writer(token=TOKEN, notion_version="2026-12-01") as writer,
+):
+    assert writer.append_children(page["id"], children=[child], after=anchor) == batch
+(request,) = seen
+assert request.method == "PATCH"
+assert str(request.url) == f"https://api.notion.com/v1/blocks/{page['id']}/children"
+assert request.headers["Notion-Version"] == "2026-12-01"
+assert json.loads(request.content) == {
+    "children": [child],
+    "position": {"type": "after_block", "after_block": {"id": anchor}},
+}
+
 seen.clear()
 root = page | {"properties": {}, "last_edited_time": "2026-01-01T00:00:00Z"}
 toggle = {

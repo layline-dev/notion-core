@@ -1,11 +1,13 @@
 """Socket-guarded end-to-end requests through the real SDK."""
 
 import json
+from collections.abc import Mapping
+from types import MappingProxyType
 
 import httpx
 import pytest
 
-from notion_core import ReadError
+from notion_core import ReadError, blocks
 from notion_core.writes import WriteError, open_writer
 from tests.fake_notion import (
     BLOCK_ID,
@@ -88,8 +90,249 @@ def test_wire(make_reader, notion, version, position):
     ]
 
 
+class DisguisedID(str):
+    def replace(self, *args, **kwargs):
+        return block(8)["id"].replace("-", "")
+
+
+@pytest.mark.parametrize("version", ["2025-09-03", "2026-12-01"])
+@pytest.mark.parametrize("field", ["parent", "after", "receipt"])
+def test_uuid_identity(notion, version, field):
+    parent = DisguisedID(PAGE_ID) if field == "parent" else PAGE_ID
+    uid = BLOCK_ID if field == "receipt" else PAGE_ID
+    anchor = uid.upper().replace("-", "")
+    if field != "parent":
+        anchor = DisguisedID(anchor)
+    notion.add("PATCH", APPEND, ok(listing([ONE])))
+    with (
+        open_writer(token=TOKEN, notion_version=version) as w,
+        pytest.raises(WriteError) as caught,
+    ):
+        w.append_children(parent, children=[PARA], after=anchor)
+    if field == "receipt":
+        assert (caught.value.kind, caught.value.outcome) == ("malformed", "unknown")
+        assert len(notion.requests) == 1
+        body = notion.body(0)
+        sent = body.get("after") or body["position"]["after_block"]["id"]
+        assert sent == anchor
+    else:
+        assert (caught.value.kind, caught.value.outcome) == ("invalid", "not_sent")
+        assert not notion.requests
+
+
+def test_plain_id_paths_and_receipts(make_reader, notion):
+    class Target(DisguisedID):
+        def __str__(self):
+            return PAGE_ID
+
+        def __format__(self, spec):
+            return PAGE_ID
+
+    uid = BLOCK_ID.upper().replace("-", "")
+    target = Target(uid)
+    path = f"/v1/blocks/{uid}"
+    notion.add("GET", path, ok(ONE))
+    notion.add("PATCH", path, ok(ONE))
+    notion.add("POST", "/v1/pages", ok(CREATED))
+    with open_writer(token=TOKEN) as w:
+        w.create_page(parent={"page_id": DisguisedID(PAGE_ID)}, raw_properties={})
+        assert w.update_block(target, raw_block={"paragraph": PARA["paragraph"]}) == ONE
+    assert make_reader().get_block(target) == ONE
+    assert notion.body(0)["parent"] == PARENT
+    assert [r.url.path for r in notion.requests] == ["/v1/pages", path, path]
+
+
+def test_writer_uses_validated_header_value(notion):
+    class Header(str):
+        def __format__(self, spec):
+            return "other"
+
+    notion.add("PATCH", APPEND, ok(listing([ONE])))
+    with open_writer(token=Header(TOKEN)) as w:
+        w.append_children(PAGE_ID, children=[PARA])
+    assert notion.requests[0].headers["Authorization"] == f"Bearer {TOKEN}"
+
+
+def test_position_matches_header(notion):
+    class Revision(str):
+        def __eq__(self, other):
+            return True
+
+    notion.add("PATCH", APPEND, ok(listing([ONE])))
+    with open_writer(token=TOKEN, notion_version=Revision("2026-12-01")) as w:
+        w.append_children(PAGE_ID, after=block(2)["id"], children=[PARA])
+    assert notion.requests[0].headers["Notion-Version"] == "2026-12-01"
+    assert notion.body(0)["position"]["after_block"] == {"id": TWO["id"]}
+
+
+def test_snapshot_each_child_before_resuming_iterator(notion):
+    class Children(list):
+        def __iter__(self):
+            child = PARA.copy()
+            yield child
+            child.clear()
+            child.update(LINE)
+            yield child
+
+    notion.add("POST", "/v1/pages", ok(CREATED))
+    with open_writer(token=TOKEN) as w:
+        w.create_page(parent=PARENT, raw_properties={}, children=Children())
+    assert notion.body(0)["children"] == [PARA, LINE]
+
+
 def nested(children):
     return {**PARA, "paragraph": {"rich_text": [], "children": children}}
+
+
+@pytest.mark.parametrize("version", ["2025-09-03", "2026-12-01"])
+def test_child_mappings(notion, version):
+    class SingleRead(Mapping):
+        def __len__(self):
+            pytest.fail("unexpected length lookup")
+
+        def __iter__(self):
+            return iter(LINE)
+
+        def __getitem__(self, key):
+            return remaining.pop(key)
+
+    remaining = LINE.copy()
+    notion.add("PATCH", APPEND, ok(listing([TWO])))
+    notion.add("POST", "/v1/pages", ok(CREATED))
+    with open_writer(token=TOKEN, notion_version=version) as w:
+        w.append_children(PAGE_ID, children=[MappingProxyType(blocks.divider())])
+        w.create_page(
+            parent=PARENT, raw_properties={}, children=[nested([SingleRead()])]
+        )
+    assert not remaining
+    assert notion.body(0) == {"children": [LINE]}
+    assert notion.body(1)["children"] == [nested([LINE])]
+
+
+def test_child_mapping_boundaries(notion):
+    class Duplicate(Mapping):
+        def __len__(self):
+            return len(LINE) + 1
+
+        def __iter__(self):
+            yield from LINE
+            yield "type"
+
+        def __getitem__(self, key):
+            return LINE[key]
+
+    cyclic = nested([])
+    proxy = MappingProxyType(cyclic)
+    cyclic["paragraph"]["children"].append(proxy)
+    with open_writer(token=TOKEN) as w:
+        for item in (Duplicate(), proxy, {**LINE, "divider": MappingProxyType({})}):
+            with pytest.raises(WriteError) as caught:
+                w.append_children(PAGE_ID, children=[item])
+            assert (caught.value.kind, caught.value.outcome) == ("invalid", "not_sent")
+        with pytest.raises(WriteError) as caught:
+            w.create_page(parent=PARENT, raw_properties={"x": MappingProxyType({})})
+        assert (caught.value.kind, caught.value.outcome) == ("invalid", "not_sent")
+    assert not notion.requests
+
+
+@pytest.mark.parametrize("reported", [0, 101, None])
+def test_actual_children(notion, reported):
+    class Children(list):
+        def __len__(self):
+            if reported is None:
+                raise RuntimeError
+            return reported
+
+    expected = [LINE] * 100
+    props = {"x": {"children": [1] * 101, "rich_text": [2] * 101}}
+    notion.add("POST", "/v1/pages", ok(CREATED))
+    with open_writer(token=TOKEN) as w:
+        w.create_page(parent=PARENT, raw_properties=props, children=Children(expected))
+    assert notion.body(0) == {
+        "properties": props,
+        "parent": PARENT,
+        "children": expected,
+    }
+
+
+@pytest.mark.parametrize("hint", [0, 101, None])
+def test_ignore_iterator_hint(notion, hint):
+    consulted = []
+
+    class Iterator:
+        def __init__(self):
+            self.items = iter([LINE])
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            return next(self.items)
+
+        def __length_hint__(self):
+            consulted.append(hint)
+            if hint is None:
+                raise RuntimeError
+            return hint
+
+    class Children(list):
+        def __iter__(self):
+            return Iterator()
+
+    notion.add("PATCH", APPEND, ok(listing([TWO])))
+    with open_writer(token=TOKEN) as w:
+        w.append_children(PAGE_ID, children=Children())
+    assert not consulted
+    assert notion.body(0) == {"children": [LINE]}
+
+
+@pytest.mark.parametrize("base", [list, tuple])
+@pytest.mark.parametrize("field", ["root", "children", "rich_text", "update"])
+@pytest.mark.parametrize("stop", [1, 101])
+def test_array_consumption(notion, base, field, stop):
+    span = {"type": "text", "text": {"content": "x"}}
+
+    class Extra(dict):
+        def items(self):
+            pytest.fail("expanded element 101")
+
+    class Items(base):
+        def __len__(self):
+            return 1
+
+        def __iter__(self):
+            for index in range(stop):
+                item = LINE if field in ("root", "children") else span
+                yield Extra(item) if index == 100 else item
+            if stop == 101:
+                pytest.fail("requested element 102")
+            raise RuntimeError("interrupted")
+
+    values = Items()
+    patch = {"paragraph": {"rich_text": values}}
+    with open_writer(token=TOKEN) as w, pytest.raises(WriteError) as caught:
+        if field == "root":
+            w.append_children(PAGE_ID, children=values)
+        elif field == "update":
+            w.update_block(BLOCK_ID, raw_block=patch)
+        else:
+            item = nested(values) if field == "children" else PARA | patch
+            w.create_page(parent=PARENT, raw_properties={}, children=[item, item])
+    assert (caught.value.kind, caught.value.outcome) == ("invalid", "not_sent")
+    assert caught.value.__context__ is None
+    assert not notion.requests
+
+
+@pytest.mark.parametrize("base", [str, bytes, bytearray])
+def test_non_array_children(notion, base):
+    class Trap(base):
+        def __iter__(self):
+            pytest.fail("iterated scalar")
+
+    with open_writer(token=TOKEN) as w, pytest.raises(WriteError) as caught:
+        w.append_children(PAGE_ID, children=Trap(1))
+    assert (caught.value.kind, caught.value.outcome) == ("invalid", "not_sent")
+    assert not notion.requests
 
 
 @pytest.mark.parametrize(
@@ -105,6 +348,8 @@ def nested(children):
         lambda w: w.append_children(PAGE_ID, children=[LINE], after=""),
         lambda w: w.append_children(TOKEN, children=[LINE]),
         lambda w: w.append_children(PAGE_ID, children=[]),
+        lambda w: w.append_children(PAGE_ID, children=[nested([])]),
+        lambda w: w.append_children(PAGE_ID, children=memoryview(b"x")),
         lambda w: w.set_page_in_trash(PAGE_ID, in_trash=1),
         lambda w: w.update_block(
             BLOCK_ID, raw_block={"paragraph": {"children": [LINE]}}
@@ -441,6 +686,52 @@ def test_bound_before_json_escape(notion, monkeypatch, operation, as_key):
     assert not oversized and not notion.requests
 
 
+@pytest.mark.parametrize("operation", ["create", "update"])
+def test_root_mapping_stops_at_duplicate(notion, operation):
+    class Repeated(dict):
+        def __iter__(self):
+            yield "paragraph"
+            yield "paragraph"
+            pytest.fail("read past duplicate key")
+
+    data = Repeated(paragraph={"rich_text": []})
+    with open_writer(token=TOKEN) as w, pytest.raises(WriteError) as caught:
+        if operation == "create":
+            w.create_page(parent=PARENT, raw_properties=data, children=[LINE])
+        else:
+            w.update_block(BLOCK_ID, raw_block=data)
+    assert (caught.value.kind, caught.value.outcome) == ("invalid", "not_sent")
+    assert not notion.requests
+
+
+@pytest.mark.parametrize("create", [True, False])
+def test_blank_property_name_without_children(notion, create):
+    class Blank(str):
+        def strip(self, chars=None):
+            return "name"
+
+    props = {Blank(" "): {}}
+    with open_writer(token=TOKEN) as w, pytest.raises(WriteError) as caught:
+        if create:
+            w.create_page(parent=PARENT, raw_properties=props)
+        else:
+            w.update_page_properties(PAGE_ID, raw_properties=props)
+    assert (caught.value.kind, caught.value.outcome) == ("invalid", "not_sent")
+    assert not notion.requests
+
+
+@pytest.mark.parametrize("children", [None, [LINE]])
+def test_invalid_property_not_expanded(notion, children):
+    class Invalid(list):
+        def __iter__(self):
+            pytest.fail("expanded a non-mapping property")
+
+    with open_writer(token=TOKEN) as w, pytest.raises(WriteError) as caught:
+        w.create_page(parent=PARENT, raw_properties={"x": Invalid()}, children=children)
+    assert (caught.value.kind, caught.value.outcome) == ("invalid", "not_sent")
+    assert not notion.requests
+
+
 def test_nested_property_key_collision(notion):
     with open_writer(token=TOKEN) as w, pytest.raises(WriteError) as caught:
         w.create_page(
@@ -542,15 +833,21 @@ def test_limits(notion):
 
 
 @pytest.mark.parametrize(
-    "reply,outcome",
+    "reply,kind,outcome",
     [
-        (httpx.ReadTimeout(TOKEN), "unknown"),
-        (httpx.RemoteProtocolError(TOKEN), "unknown"),
-        (error(307, headers={"location": "https://example.org"}), "unknown"),
-        (error(429, "rate_limited"), "rejected"),
-        (error(503), "unknown"),
-        (ok({}), "unknown"),
-        (httpx.Response(200, content=b"{"), "unknown"),
+        (httpx.ReadTimeout(TOKEN), "transient", "unknown"),
+        (httpx.RemoteProtocolError(TOKEN), "transient", "unknown"),
+        (error(307, headers={"location": "https://example.org"}), "fatal", "unknown"),
+        (error(400, "validation_error"), "invalid", "rejected"),
+        (error(403, TOKEN), "denied", "rejected"),
+        (error(408), "fatal", "unknown"),
+        (error(409, "conflict_error"), "transient", "rejected"),
+        (error(429, "rate_limited"), "limited", "rejected"),
+        (error(429, "public_api_request_blocked"), "blocked", "rejected"),
+        (error(503), "transient", "unknown"),
+        (error(529, "rate_limited"), "limited", "unknown"),
+        (ok({}), "malformed", "unknown"),
+        (httpx.Response(200, content=b"{"), "transient", "unknown"),
     ],
 )
 @pytest.mark.parametrize(
@@ -566,17 +863,28 @@ def test_limits(notion):
             "/v1/pages",
             lambda w: w.create_page(parent=PARENT, raw_properties={}, children=[LINE]),
         ),
+        ("/v1/pages", lambda w: w.create_page(parent=PARENT, raw_properties={})),
+        (TRASH, lambda w: w.update_page_properties(PAGE_ID, raw_properties={"x": {}})),
+        (TRASH, lambda w: w.set_page_in_trash(PAGE_ID, in_trash=False)),
     ],
 )
-def test_no_replay(notion, path, call, reply, outcome):
-    notion.add("POST" if path == "/v1/pages" else "PATCH", path, reply)
-    with open_writer(token=TOKEN) as w, pytest.raises(WriteError) as caught:
+@pytest.mark.parametrize("version", ["2025-09-03", "2026-12-01"])
+def test_no_replay(notion, caplog, path, call, reply, kind, outcome, version):
+    caplog.set_level("DEBUG")
+    method = "POST" if path == "/v1/pages" else "PATCH"
+    notion.add(method, path, reply)
+    with (
+        open_writer(token=TOKEN, notion_version=version) as w,
+        pytest.raises(WriteError) as caught,
+    ):
         call(w)
     exc = caught.value
-    assert exc.outcome == outcome and exc.__context__ is exc.__cause__ is None
+    assert (exc.kind, exc.outcome) == (kind, outcome)
+    assert exc.__context__ is exc.__cause__ is None
     for secret in (TOKEN, PROVIDER_TEXT):
-        assert secret not in f"{exc} {vars(exc)}"
-    assert len(notion.requests) == 1
+        assert secret not in f"{exc} {exc!r} {vars(exc)} {caplog.text}"
+    assert [(r.method, r.url.path) for r in notion.requests] == [(method, path)]
+    assert notion.requests[0].headers["Notion-Version"] == version
 
 
 @pytest.mark.parametrize(
@@ -619,6 +927,24 @@ def test_bad_trash(notion, fields):
     with open_writer(token=TOKEN) as w, pytest.raises(WriteError) as caught:
         w.set_page_in_trash(PAGE_ID, in_trash=True)
     assert caught.value.outcome == "unknown"
+
+
+def test_wrong_block_type(make_reader, notion):
+    quote = {
+        "object": "block",
+        "id": BLOCK_ID,
+        "type": "quote",
+        "quote": {"rich_text": []},
+        "parent": ONE["parent"],
+    }
+    notion.add("PATCH", PATH, ok(quote))
+    notion.add("GET", PATH, ok(quote))
+    with open_writer(token=TOKEN) as w, pytest.raises(WriteError) as caught:
+        w.update_block(BLOCK_ID, raw_block={"paragraph": PARA["paragraph"]})
+    assert (caught.value.kind, caught.value.outcome) == ("malformed", "unknown")
+    assert [(r.method, r.url.path) for r in notion.requests] == [("PATCH", PATH)]
+    assert notion.body(0) == {"paragraph": {"rich_text": []}}
+    assert make_reader().get_block(BLOCK_ID) == quote
 
 
 @pytest.mark.parametrize(

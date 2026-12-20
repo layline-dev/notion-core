@@ -234,7 +234,8 @@ class Reader:
         except (ValueError, RecursionError):
             pass
         else:
-            if schema._matches(source_id):
+            # get_data_source already validated the exact spelling sent.
+            if schema._matches(str.__str__(source_id)):
                 return schema
         raise _responses.malformed("Invalid or mismatched data source schema.")
 

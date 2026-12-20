@@ -74,17 +74,17 @@ def _properties(
 ) -> dict[str, Any]:
     if not isinstance(properties, Mapping):
         raise ValueError
-    values = dict(properties)
-    if not all(
-        isinstance(k, str) and (bounded or k.strip()) and isinstance(v, Mapping)
-        for k, v in values.items()
-    ):
-        raise ValueError
-    # Snapshot before pacing. Reject encoding failures and colliding keys
-    # here, not inside the SDK where delivery could be ambiguous.
+    # Snapshot before pacing. For content requests, bound the input while
+    # consuming it rather than first collecting every caller-supplied key.
     if bounded:
-        snapshot: dict[str, Any] = _payloads._snapshot(values)
+        snapshot: dict[str, Any] = _payloads._snapshot(properties)
     else:
+        values = dict(properties)
+        if not all(
+            isinstance(k, str) and str.strip(k) and isinstance(v, Mapping)
+            for k, v in values.items()
+        ):
+            raise ValueError
         encoded = json.dumps(values, ensure_ascii=False, allow_nan=False).encode()
         snapshot = json.loads(encoded, object_pairs_hook=_checks._unique_keys)
     return snapshot
@@ -255,7 +255,7 @@ class Writer:
             items = _payloads.children(children)
             body: dict[str, Any] = {"children": items}
             if after is not None:
-                _checks.object_id(after, "after", session._token)
+                after = _checks.object_id(after, "after", session._token)
                 if UUID(after) == UUID(target):
                     raise ValueError
                 version = session._settings.notion_version

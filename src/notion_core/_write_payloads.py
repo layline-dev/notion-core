@@ -1,7 +1,7 @@
 """Validate the small native content subset before pacing or dispatch."""
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from typing import Any
 
 import httpx
@@ -63,47 +63,64 @@ def _color(value: object) -> str:
     return color
 
 
+def _fields(value: object, allowed: set[str]) -> dict[str, Any]:
+    # Read each field once. Reject unknown or repeated keys as we go, without
+    # materializing an arbitrarily large mapping or retaining subclass keys.
+    if not isinstance(value, Mapping):
+        raise ValueError
+    limit = max(map(len, allowed))
+    fields: dict[str, Any] = {}
+    for key in value:
+        name = _bounded_string(key, limit)
+        if name not in allowed or name in fields:
+            raise ValueError
+        fields[name] = value[key]
+    return fields
+
+
 def span(raw: Mapping[str, Any]) -> dict[str, Any]:
-    if (
-        not isinstance(raw, Mapping)
-        or raw.get("type") != "text"
-        or set(raw) - {"type", "text", "annotations"}
-    ):
+    fields = _fields(raw, {"type", "text", "annotations"})
+    if _bounded_string(fields.get("type"), 4) != "text":
         raise ValueError
-    data = raw.get("text")
-    if not isinstance(data, Mapping) or set(data) - {"content", "link"}:
-        raise ValueError
+    data = _fields(fields.get("text"), {"content", "link"})
     text: dict[str, Any] = {"content": _string(data.get("content"))}
     if "link" in data:
-        link = data["link"]
-        if not isinstance(link, Mapping) or set(link) != {"url"}:
-            raise ValueError
-        url = _string(link["url"])
+        link = _fields(data["link"], {"url"})
+        url = _string(link.get("url"))
         if not url.strip():
             raise ValueError
         text["link"] = {"url": url}
     result: dict[str, Any] = {"type": "text", "text": text}
-    if "annotations" in raw:
-        style = raw["annotations"]
-        if not isinstance(style, Mapping) or set(style) - _FLAGS - {"color"}:
+    if "annotations" in fields:
+        annotations = _fields(fields["annotations"], _FLAGS | {"color"})
+        flags = _FLAGS.intersection(annotations)
+        if any(type(annotations[k]) is not bool for k in flags):
             raise ValueError
-        if any(not isinstance(style[k], bool) for k in _FLAGS.intersection(style)):
-            raise ValueError
-        annotations = dict(style)
         if "color" in annotations:
             annotations["color"] = _color(annotations["color"])
         result["annotations"] = annotations
     return result
 
 
-def spans(values: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    if (
-        not isinstance(values, Sequence)
-        or isinstance(values, (str, bytes, bytearray))
-        or len(values) > 100
+def _array(values: Sequence[Any]) -> Iterator[Any]:
+    if not isinstance(values, Sequence) or isinstance(
+        values, (str, bytes, bytearray, memoryview)
     ):
         raise ValueError
-    return [span(value) for value in values]
+    # Never ask for a length or hint. Reject the extra item before expanding it.
+    for index, value in enumerate(values):
+        if index == 100:
+            raise ValueError
+        yield value
+
+
+def spans(values: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    try:
+        return [span(value) for value in _array(values)]
+    except Exception:
+        # Raise outside the handler so iterator errors cannot leak caller data.
+        failure = ValueError()
+    raise failure
 
 
 def _content(kind: str, data: object, *, creating: bool) -> None:
@@ -126,7 +143,7 @@ def _content(kind: str, data: object, *, creating: bool) -> None:
         spans(data["rich_text"])
 
 
-def _snapshot(value: object) -> Any:
+def _snapshot(value: Mapping[str, Any] | Sequence[Any], *, native: bool = False) -> Any:
     # Repeated references can expand exponentially. Stop while encoding,
     # before materializing or decoding the full tree. Use compact JSON here;
     # check_size still measures the final wrapped request with httpx.
@@ -152,17 +169,31 @@ def _snapshot(value: object) -> Any:
             emit(escaped[1:-1].encode())
         emit(b'"')
 
-    def visit(item: object) -> None:
-        if isinstance(item, str):
+    def array(items: Sequence[Any], *, blocks: bool) -> None:
+        emit(b"[")
+        # Serialize each yield before advancing a possibly stateful iterator.
+        # Raw page properties share the byte budget, not the native array limit.
+        elements = _array(items) if native else items
+        for index, child in enumerate(elements):
+            if index:
+                emit(b",")
+            visit(child, block=blocks)
+        emit(b"]")
+
+    def visit(item: object, *, block: bool = False, key_name: str = "") -> None:
+        if block:
+            if not isinstance(item, Mapping):
+                raise ValueError
+        elif isinstance(item, str):
             quoted(item)
             return
-        if not isinstance(item, (dict, list, tuple)):
+        elif not isinstance(item, (dict, list, tuple)):
             emit(encoder.encode(item).encode())
             return
         if id(item) in active:
             raise ValueError
         active.add(id(item))
-        if isinstance(item, dict):
+        if isinstance(item, dict) or (block and isinstance(item, Mapping)):
             emit(b"{")
             for index, (key, child) in enumerate(item.items()):
                 if index:
@@ -173,29 +204,40 @@ def _snapshot(value: object) -> Any:
                     key = encoder.encode(key)
                 quoted(key)
                 emit(b":")
-                visit(child)
+                visit(child, key_name=key)
             emit(b"}")
-        else:
-            emit(b"[")
-            for index, child in enumerate(item):
-                if index:
-                    emit(b",")
-                visit(child)
-            emit(b"]")
+        elif isinstance(item, (list, tuple)):
+            array(item, blocks=native and str.__eq__(key_name, "children"))
         active.remove(id(item))
 
-    visit(value)
-    snapshot = json.loads(encoded, object_pairs_hook=_checks._unique_keys)
-    # Root property names and update kinds must be nonblank as plain strings.
-    if isinstance(snapshot, dict) and any(not key.strip() for key in snapshot):
-        raise ValueError
-    return snapshot
+    active.add(id(value))
+    if isinstance(value, Mapping):
+        emit(b"{")
+        seen: set[str] = set()
+        for key in value:
+            name = _bounded_string(key, 500_000 - len(encoded) - 2)
+            if not name.strip() or name in seen or (native and seen):
+                raise ValueError
+            if seen:
+                emit(b",")
+            seen.add(name)
+            quoted(name)
+            emit(b":")
+            child = value[key]
+            # Property values and block patches must be JSON objects.
+            if not isinstance(child, dict):
+                raise ValueError
+            visit(child)
+        emit(b"}")
+    else:
+        array(value, blocks=native)
+    return json.loads(encoded, object_pairs_hook=_checks._unique_keys)
 
 
 def update(raw: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(raw, Mapping):
         raise ValueError
-    body: dict[str, Any] = _snapshot(dict(raw))
+    body: dict[str, Any] = _snapshot(raw, native=True)
     (kind,) = body
     _content(kind, body[kind], creating=False)
     check_size(body)
@@ -222,9 +264,9 @@ def _count(items: object, depth: int) -> int:
 
 
 def children(values: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    if not isinstance(values, Sequence) or not 1 <= len(values) <= 100:
+    if isinstance(values, Mapping):
         raise ValueError
-    items: list[dict[str, Any]] = _snapshot(list(values))
+    items: list[dict[str, Any]] = _snapshot(values, native=True)
     if _count(items, 1) > 1000:
         raise ValueError
     return items

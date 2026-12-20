@@ -1,4 +1,5 @@
 import importlib
+from collections.abc import Mapping
 
 import pytest
 
@@ -100,6 +101,84 @@ def test_detached_style_and_link_limits(blocks):
         blocks.text("a", link=link + "a")
     with pytest.raises(ValueError):
         blocks.text("a", color="not-a-color")
+
+
+@pytest.mark.parametrize("reported", [0, 101, None])
+@pytest.mark.parametrize("actual", [0, 100])
+def test_span_count(blocks, reported, actual):
+    class Spans(list):
+        def __len__(self):
+            if reported is None:
+                raise RuntimeError
+            return reported
+
+    expected = [blocks.text("x")] * actual
+    assert blocks.quote(Spans(expected))["quote"]["rich_text"] == expected
+
+
+@pytest.mark.parametrize("stop", [1, 100, 101])
+def test_span_interruption_or_overflow(blocks, stop):
+    class Spans(list):
+        def __iter__(self):
+            for _ in range(stop):
+                yield blocks.text("x")
+            if stop == 101:
+                pytest.fail("requested a 102nd span")
+            raise RuntimeError("interrupted")
+
+    with pytest.raises(ValueError) as caught:
+        blocks.paragraph(Spans())
+    assert caught.value.__context__ is caught.value.__cause__ is None
+
+
+@pytest.mark.parametrize("binary", [b"", bytearray(), memoryview(b"")])
+def test_binary_spans(blocks, binary):
+    with pytest.raises(ValueError):
+        blocks.quote(binary)
+
+
+def test_single_annotation_snapshot(blocks):
+    later = []
+
+    class Style(Mapping):
+        reads = 0
+
+        def __iter__(self):
+            yield "bold"
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, key):
+            self.reads += 1
+            return True if self.reads == 1 else later
+
+    style = Style()
+    span = blocks.text("ok") | {"annotations": style}
+    result = blocks.quote([span])["quote"]["rich_text"]
+    later.append("changed")
+    assert result == [blocks.text("ok", bold=True)]
+    assert style.reads == 1
+
+
+def test_span_duplicate_keys_stop_early(blocks):
+    class Style(dict):
+        def __iter__(self):
+            yield "bold"
+            yield "bold"
+            pytest.fail("read past duplicate")
+
+    with pytest.raises(ValueError):
+        blocks.quote([blocks.text("ok") | {"annotations": Style(bold=True)}])
+
+
+def test_span_type_uses_stored_text(blocks):
+    class Kind(str):
+        def __ne__(self, other):
+            return False
+
+    with pytest.raises(ValueError):
+        blocks.quote([blocks.text("ok") | {"type": Kind("link")}])
 
 
 def test_builders(blocks):
