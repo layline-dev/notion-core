@@ -6,8 +6,9 @@ the batch it came from being well formed.
 """
 
 from typing import Any, TypeGuard
+from uuid import UUID
 
-from notion_core._checks import holds_token
+from notion_core._checks import holds_token, is_object_id
 from notion_core._errors import ReadError
 
 
@@ -25,6 +26,88 @@ def single(response: object, expected: str) -> dict[str, Any]:
         raise malformed(f"Notion's answer is not a {expected} object.")
     check_request_status(response)
     return response
+
+
+def check_terminal(response: dict[str, Any]) -> None:
+    """Native content receipts must not advertise unfinished work."""
+    if response.get("has_more", False) is not False or any(
+        response.get(field) is not None
+        for field in ("next_cursor", "next_url", "incomplete_reason")
+    ):
+        raise malformed("Expected a terminal response.")
+
+
+def block(
+    response: object,
+    token: str,
+    *,
+    target: str | None = None,
+    expected: str | None = None,
+) -> dict[str, Any]:
+    item = single(response, "block")
+    check_terminal(item)
+    uid = item.get("id")
+    kind = item.get("type")
+    if (
+        not is_object_id(uid)
+        or holds_token(uid, token)
+        or (target is not None and UUID(uid) != UUID(target))
+        or not isinstance(kind, str)
+        or not kind.strip()
+        or kind in ("parent", "request_status", "created_by", "last_edited_by")
+        or not isinstance(item.get(kind), dict)
+        or (expected is not None and kind != expected)
+    ):
+        raise malformed("Invalid or mismatched block.")
+    for flag in ("has_children", "archived", "in_trash"):
+        if flag in item and not isinstance(item[flag], bool):
+            raise malformed("Invalid block flag.")
+    if (
+        "archived" in item
+        and item.get("in_trash", item["archived"]) != item["archived"]
+    ):
+        raise malformed("Contradictory block flags.")
+    return item
+
+
+def appended(
+    response: object,
+    token: str,
+    parent_id: str,
+    children: list[dict[str, Any]],
+    after: str | None,
+) -> dict[str, Any]:
+    envelope = single(response, "list")
+    check_terminal(envelope)
+    items = envelope.get("results")
+    if (
+        not isinstance(items, list)
+        or len(items) != len(children)
+        or envelope.get("type", "block") != "block"
+    ):
+        raise malformed("Incomplete block receipt.")
+    seen = {UUID(parent_id)}
+    if after is not None:
+        seen.add(UUID(after))
+    parent_kind = None
+    for item, child in zip(items, children, strict=True):
+        block(item, token, expected=child["type"])
+        uid = UUID(item["id"])
+        parent = item.get("parent")
+        if uid in seen or not isinstance(parent, dict):
+            raise malformed("Invalid appended block identity.")
+        seen.add(uid)
+        key = parent.get("type")
+        if (
+            key not in ("page_id", "block_id")
+            or set(parent) != {"type", key}
+            or not is_object_id(parent[key])
+            or UUID(parent[key]) != UUID(parent_id)
+            or (parent_kind is not None and key != parent_kind)
+        ):
+            raise malformed("Invalid appended block parent.")
+        parent_kind = key
+    return envelope
 
 
 def batch(

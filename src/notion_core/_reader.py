@@ -245,6 +245,13 @@ class Reader:
         response = self._send(partial(self._sdk.pages.retrieve, page_id))
         return _responses.single(response, "page")
 
+    def get_block(self, block_id: str) -> dict[str, Any]:
+        """Retrieve a single raw block, checking its identity and type envelope."""
+        self._ensure_open()
+        target = _checks.object_id(block_id, "block_id", self._token)
+        response = self._send(partial(self._sdk.blocks.retrieve, target))
+        return _responses.block(response, self._token, target=target)
+
     def get_document(
         self,
         page_id: str,

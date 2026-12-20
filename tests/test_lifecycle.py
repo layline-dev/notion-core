@@ -31,6 +31,7 @@ ALL_READS = {
     "get_database": lambda r: r.get_database(DATABASE_ID),
     "get_data_source": lambda r: r.get_data_source(DATA_SOURCE_ID),
     "get_page": lambda r: r.get_page(PAGE_ID),
+    "get_block": lambda r: r.get_block(BLOCK_ID),
     "get_document": lambda r: r.get_document(PAGE_ID),
     "query_pages": lambda r: r.query_pages(DATA_SOURCE_ID),
     "iter_block_children": lambda r: r.iter_block_children(BLOCK_ID),

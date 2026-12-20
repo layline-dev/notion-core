@@ -8,6 +8,9 @@ All notable changes to this project are recorded here. The format follows
 
 ### Added
 
+- `notion_core.blocks` builders, `Reader.get_block()` and single-attempt
+  `Writer` methods for initial page children, appending children, updating a
+  block and moving a page to or from trash.
 - `Reader.get_document()` returns a detached `Document` with completed page
   properties, ordered native blocks and explicit gaps on opt-in partial reads.
 - `Reader.get_schema()` and offline `Schema` snapshots with property

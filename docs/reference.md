@@ -67,8 +67,12 @@ reader does not inspect them for secrets.
 Each answer is checked before anything in it is returned.
 
 - A single object must be a JSON object whose `object` is `database`,
-  `data_source` or `page`, as asked for.
-- Every batch of a list must have `object` `"list"`, a `results` array and a
+  `data_source`, `page` or `block`, as asked for.
+- `get_block`, `update_block`, `set_page_in_trash`, creation with children,
+  and both the append envelope and each appended block require terminal
+  responses: `has_more` absent or exactly false, and `next_cursor`, `next_url`
+  and `incomplete_reason` absent or null.
+- Every paginated read batch must have `object` `"list"`, a `results` array and a
   boolean `has_more`. Each item must be an object of the endpoint's type:
   `block` for block children, `property_item` for property items, and
   `page` for queries. A query can also return data sources (notion-client
@@ -82,9 +86,13 @@ Each answer is checked before anything in it is returned.
   null or absent.
 - `request_status`, when present at the top level of an answer (a list, a
   single object, or a single property item), must indicate completion and
-  must not contain a non-null `incomplete_reason`. `"incomplete"` raises
-  `incomplete`; anything else is `malformed`. The low-level methods do not
-  check nested objects. Document snapshots add the checks described below.
+  must not contain a non-null `incomplete_reason`. On reads, a status type
+  of `"incomplete"` raises `ReadError` with kind `incomplete`; other invalid
+  statuses are `malformed`. On writes, an incomplete or invalid receipt
+  raises `WriteError` with kind `malformed` and outcome `unknown` because
+  the mutation may have succeeded. Paginated reads do not check
+  nested objects. Appends also check each returned block's `request_status`.
+  Document snapshots add the checks described below.
 - `iter_property_items` accepts a single `property_item` as the first
   answer, for properties that are not paginated. A later page must be a
   list.
@@ -167,11 +175,53 @@ its parent type and ID must match the request, ignoring ID case and dashes.
 This checks the POST response only, not a readback. A malformed response
 leaves the outcome `unknown`: the page may already exist.
 
+## Native content
+
+`notion_core.blocks` builds detached dictionaries without I/O. `paragraph`,
+`heading` (keyword `level=2`, 1–3), `bulleted_item`, `numbered_item`,
+`to_do` (keyword `checked=False`) and `quote` take one string or a sequence
+of explicit `text` spans. `divider()` takes no arguments. `text(content, *,
+link=None, bold=False, italic=False, strikethrough=False, underline=False,
+code=False, color=None)` accepts a URL string and native annotation colors.
+Invalid builder inputs raise `ValueError`. No Markdown or automatic splitting.
+
+- `Writer.create_page(*, parent, raw_properties, children=None)` omits
+  children for `None`. Otherwise the children go in the same POST; the
+  returned page must identify its parent and have an ID distinct from that
+  parent page. This is not proof of child content.
+- `Writer.append_children(parent_id, *, children, after=None)` sends one
+  ordered PATCH to `/v1/blocks/{parent_id}/children`. Omit `after` to append
+  at the end. The sibling ID must differ from the parent UUID, ignoring case
+  and dashes. `2025-09-03` sends `after` directly;
+  `2026-12-01` sends `position: {type: after_block, after_block: {id: …}}`.
+  Other revisions refuse positioning before dispatch. Returns the raw list
+  envelope only after checking completion, count, ordered types, unique IDs
+  and matching page or block parent for every top-level result.
+- `Writer.update_block(block_id, *, raw_block)` sends one PATCH with just
+  one supported text block key, e.g. `{"to_do": {"checked": false}}`.
+  Supply only changed fields (`rich_text`, `color`, or to-do `checked`).
+  `rich_text: []` clears text. No type, children, archive or metadata fields.
+  Use the existing type; there is no preliminary lookup. Both this method
+  and `Reader.get_block(block_id)` return the raw block after checking its
+  type envelope and target UUID. Only the read uses read retries.
+- `Writer.set_page_in_trash(page_id, *, in_trash)` sends just the boolean
+  `in_trash` in one page PATCH on both revisions. The returned page ID and
+  trash state must match; `archived`, if present, must agree.
+
+Supply 1–100 blocks per children array, at most two levels and 1,000 total.
+Nest under the type-specific `children` of a paragraph, list item, quote or
+to-do. Each rich text array holds at most 100 text spans, each content or
+link at most 2,000 UTF-16 units. Content requests are capped at 500,000
+bytes using the SDK transport's JSON encoding, including properties and
+positioning. Nothing is chunked. Invalid inputs are `not_sent`; a malformed
+receipt means `unknown`. Use separate reads to reconcile identity, order,
+content or trash state before deciding how to proceed. Never retry blindly.
+
 ## Page property updates
 
 `Writer.update_page_properties(page_id, *, raw_properties)` requires update
 access. It calls the SDK's `pages.update` once: `PATCH /v1/pages/{page_id}`
-with only `properties`. There is no read, redirect or retry. Both writer
+with only `properties`. There is no read, redirect or retry. All writer
 methods share the same pacing interval.
 
 Use the ID format above and a nonempty mapping from nonblank names or IDs
@@ -373,7 +423,7 @@ use `iter_property_items` explicitly and inspect the complete raw results.
 
 ## What it does not do
 
-- Move or trash pages, edit blocks or schemas, or upload files.
+- Reparent pages, change block types, archive blocks, edit schemas or upload files.
 - Talk to anything but `https://api.notion.com`, follow redirects, or accept
   a URL, an HTTP client or a transport.
 - Expand referenced pages or synced sources, convert to Markdown or cache.

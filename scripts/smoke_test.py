@@ -38,7 +38,7 @@ from unittest import mock  # noqa: E402
 import httpx  # noqa: E402
 
 import notion_core  # noqa: E402
-from notion_core import _reader, values  # noqa: E402
+from notion_core import _reader, blocks, values  # noqa: E402
 from notion_core.writes import WriteError, Writer, open_writer  # noqa: E402
 
 location = Path(notion_core.__file__).resolve()
@@ -139,6 +139,47 @@ assert (
 )
 assert json.loads(request.content) == {"parent": parent, "properties": {}}
 
+seen.clear()
+child = blocks.paragraph([blocks.text("Summary", bold=True)])
+returned = {
+    **child,
+    "id": "2" * 32,
+    "parent": {"type": "page_id", "page_id": page["id"]},
+}
+batch = {
+    "object": "list",
+    "results": [returned],
+    "has_more": False,
+    "next_cursor": None,
+}
+page_parent = {"page_id": "4" * 32}
+created = {**page, "parent": page_parent}
+answers = iter([created, batch, returned, {**page, "in_trash": False}, returned])
+
+
+def content(request: httpx.Request) -> httpx.Response:
+    seen.append(request)
+    return httpx.Response(200, json=next(answers))
+
+
+runtime = _reader._Runtime(transport=httpx.MockTransport(content))
+with (
+    mock.patch.object(_reader, "_runtime", lambda: runtime),
+    open_writer(token=TOKEN) as writer,
+    notion_core.open_reader(token=TOKEN) as reader,
+):
+    assert (
+        writer.create_page(parent=page_parent, raw_properties={}, children=[child])
+        == created
+    )
+    assert writer.append_children(page["id"], children=[child]) == batch
+    assert (
+        writer.update_block(returned["id"], raw_block={"paragraph": child["paragraph"]})
+        == returned
+    )
+    assert writer.set_page_in_trash(page["id"], in_trash=False)["in_trash"] is False
+    assert reader.get_block(returned["id"]) == returned
+assert [r.method for r in seen] == ["POST", "PATCH", "PATCH", "PATCH", "GET"]
 seen.clear()
 root = page | {"properties": {}, "last_edited_time": "2026-01-01T00:00:00Z"}
 toggle = {
