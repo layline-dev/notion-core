@@ -69,11 +69,14 @@ reader does not inspect them for secrets.
 Each answer is checked before anything in it is returned.
 
 - A single object must be a JSON object whose `object` is `database`,
-  `data_source`, `page` or `block`, as asked for.
-- `get_block`, `update_block`, `set_page_in_trash`, creation with children,
-  and both the append envelope and each appended block require terminal
-  responses: `has_more` absent or exactly false, and `next_cursor`, `next_url`
-  and `incomplete_reason` absent or null.
+  `data_source`, `page`, `file_upload` or `block`, as asked for.
+- Terminal responses require `has_more` absent or exactly false, and
+  `next_cursor`, `next_url` and `incomplete_reason` absent or null. This
+  applies to `get_block`, `update_block`, `set_page_in_trash`, creation with
+  children, the append envelope and each appended block, upload receipts,
+  `get_file_upload`, `update_page_cover`, page creates and property updates
+  that attach uploads, and a `files` property returned as a single
+  `property_item` rather than a paginated list.
 - Every paginated read batch must have `object` `"list"`, a `results` array and a
   boolean `has_more`. Each item must be an object of the endpoint's type:
   `block` for block children, `property_item` for property items, and
@@ -190,9 +193,12 @@ retaining caller-owned mappings. Invalid inputs raise `ValueError`. No Markdown
 or automatic splitting.
 
 - `Writer.create_page(*, parent, raw_properties, children=None)` omits
-  children for `None`. Otherwise the children go in the same POST; the
-  returned page must identify its parent and have an ID distinct from that
-  parent page. This is not proof of child content.
+  children for `None`. Otherwise the children go in the same POST and the
+  response must identify the parent. With children or a Files upload, the
+  new page ID must differ from the requested page or data source UUID. An
+  echoed parent must be unambiguous; only a data source parent may include
+  `database_id`. Without children the echo remains optional. These checks
+  do not prove that child content or attachments were saved.
 - `Writer.append_children(parent_id, *, children, after=None)` sends one
   ordered PATCH to `/v1/blocks/{parent_id}/children`. Omit `after` to append
   at the end. The sibling ID must differ from the parent UUID, ignoring case
@@ -233,6 +239,87 @@ JSON encoding, including properties and positioning. Nothing is chunked.
 Invalid inputs are `not_sent`; a malformed receipt means `unknown`. Use
 separate reads to reconcile identity, order, content or trash state before
 deciding how to proceed. Never retry blindly.
+
+## File uploads
+
+`Writer.upload_file(stream, *, filename, content_type, size=None)` reads from
+an open binary stream at its current position. It never opens a path, fetches
+a URL or closes the stream. Pass a printable basename (no quotes, slashes or
+backslashes, at most 900 UTF-8 bytes) and a concrete MIME type like `image/png`
+without parameters. Notion decides which formats the workspace accepts.
+
+`size` is the exact positive number of bytes remaining. Omit it only if
+`tell()` and `seek()` can measure the remainder and restore the position.
+A declared multipart size is also checked when `seekable()` returns true.
+`read(n)` must return at most `n` bytes, with `b""` only at EOF. Short reads
+are combined. A one-byte EOF probe detects extra data and can consume that
+byte. Even an unsuccessful call can advance the stream.
+
+- Through 20 MiB, buffer the single part, create (`pending`) and send
+  (`uploaded`). Above that, buffer the first part, create (`pending`) with
+  the part count, send 10 MiB parts in order from 1 (`pending`), then
+  complete (`uploaded`). The last part can be shorter. Memory scales with
+  part size, not the entire multipart stream. Each step uses writer pacing.
+- At most 1,000 parts and 5 GiB. Free workspaces have a 5 MiB limit; there
+  is no plan lookup. The 500,000-byte JSON limit applies to page creates,
+  property changes, block placements and cover changes, not binary parts.
+- Each receipt must identify the same upload UUID and expected state.
+  A non-null byte count must agree with the running total. A malformed,
+  failed, expired or ambiguous result stops the sequence. No restart,
+  part replay, implicit attachment or follow-up read.
+
+### Attachment and expiry
+
+The result is a frozen `notion_core.media.UploadReference` with `id` and
+an optional aware `expiry_time`. It identifies a completed upload, not a
+permanent asset or proof of attachment. Only construct a reference yourself
+from independently verified completion. Attach within one hour of creation.
+Check `ref.is_expired(at=now)` with an aware datetime before reuse. A null
+deadline (possible after attachment) is not a guarantee of future validity.
+The builders do not consult a clock, refresh state or perform I/O; the wire
+dictionaries include the upload ID, not the deadline.
+
+- `media.image_block(ref, caption=None)` and `media.file_block(ref,
+  caption=None)` build children for append or creation. The optional keyword
+  caption is plain text, at most 2,000 UTF-16 units.
+- `media.files_entry(ref, name=None)` builds one entry for a raw `files`
+  array. The optional keyword name uses the filename rules. A property
+  update replaces the list; the raw page receipt does not verify each entry.
+- `Writer.update_page_cover(page_id, cover=media.page_cover(ref))` patches
+  only the cover, once. It checks the page identity and terminal response.
+  For a cover or top-level appended media block, an echoed `file_upload`
+  must match. Notion may return a hosted `file` instead. A hosted URL does
+  not prove that the requested file was persisted.
+
+### Recovery and renewal
+
+`WriteError.outcome` describes the failed step, not the whole sequence.
+Check `stage` (`validate`, `read`, `create`, `send`, `complete` or `attach`),
+`upload_id` when known and unambiguous, and `part_number` when applicable.
+Local attachment validation can fail before dispatch with `not_sent` and
+both `stage` and `upload_id` unset. After dispatch, attachment errors have
+stage `attach` and report the first checked spelling only when all references
+identify one upload UUID.
+A malformed upload-create receipt can still supply a checked upload ID for
+lookup, not proof of success.
+A local stream failure is `invalid` / `not_sent` even if earlier parts were
+accepted. An `unknown` write may have succeeded. Stop rather than replay it.
+`Reader.get_file_upload(upload_id)` returns the matching raw upload, including
+`pending`, `uploaded`, `expired` or `failed` state. For `uploaded`, reported
+part counts must agree. Sending all parts does not by itself complete a
+pending upload. Do not attach pending, failed or expired uploads. Treat raw
+responses and signed URLs as sensitive.
+
+An upload deadline and a hosted file URL's expiry are separate. After an
+uncertain attachment, inspect the page or its children separately. For a
+fresh hosted URL, re-read the original block with `get_block`, or the page
+and complete `iter_property_items(page_id, property_id)` results. A single
+Files item advertising more results or incomplete work is rejected before
+it is yielded. Verify the owner, block or property ID and type, then match
+the original stable file identity. A name, list index, unchanged block ID
+or new signature alone is not enough: someone may have replaced the image.
+If identity is missing, changed or ambiguous, stop. No URL is downloaded
+or renewed automatically.
 
 ## Page property updates
 
@@ -440,7 +527,7 @@ use `iter_property_items` explicitly and inspect the complete raw results.
 
 ## What it does not do
 
-- Reparent pages, change block types, archive blocks, edit schemas or upload files.
+- Reparent pages, change block types, archive blocks, edit schemas or download files.
 - Talk to anything but `https://api.notion.com`, follow redirects, or accept
   a URL, an HTTP client or a transport.
 - Expand referenced pages or synced sources, convert to Markdown or cache.

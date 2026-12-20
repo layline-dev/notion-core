@@ -7,7 +7,7 @@ from types import MappingProxyType
 import httpx
 import pytest
 
-from notion_core import ReadError, blocks
+from notion_core import ReadError, blocks, media
 from notion_core.writes import WriteError, open_writer
 from tests.fake_notion import (
     BLOCK_ID,
@@ -88,6 +88,192 @@ def test_wire(make_reader, notion, version, position):
         {"in_trash": True},
         {"in_trash": False},
     ]
+
+
+UPLOAD = {"type": "file_upload", "file_upload": {"id": BLOCK_ID}}
+HOSTED = {"type": "file", "file": {"url": "https://example.invalid/file?sig=a"}}
+
+
+@pytest.mark.parametrize("version", ["2025-09-03", "2026-12-01"])
+@pytest.mark.parametrize("kind", ["image", "file"])
+def test_media_placement(notion, version, kind):
+    child = {"type": kind, kind: UPLOAD}
+    result = {**block(), "parent": ONE["parent"], "type": kind, kind: HOSTED}
+    props = {"Files": {"files": [{**UPLOAD, "name": "photo"}]}}
+    notion.add("PATCH", APPEND, ok(listing([result])))
+    receipt = {"object": "page", "id": PAGE_ID, "cover": HOSTED}
+    notion.add("PATCH", TRASH, ok(receipt), ok(receipt))
+    notion.add("POST", "/v1/pages", ok(CREATED))
+    with open_writer(token=TOKEN, notion_version=version) as w:
+        w.append_children(PAGE_ID, children=[child])
+        assert w.update_page_cover(PAGE_ID, cover=UPLOAD) == receipt
+        w.update_page_properties(PAGE_ID, raw_properties=props)
+        w.create_page(parent=PARENT, raw_properties=props, children=[child])
+    assert [notion.body(i) for i in range(4)] == [
+        {"children": [child]},
+        {"cover": UPLOAD},
+        {"properties": props},
+        {"properties": props, "children": [child], "parent": PARENT},
+    ]
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        None,
+        {},
+        HOSTED,
+        {**UPLOAD, "external": {}},
+        {**UPLOAD, "file_upload": {"id": "bad"}},
+    ],
+)
+def test_invalid_cover(notion, bad):
+    with open_writer(token=TOKEN) as w, pytest.raises(WriteError) as exc:
+        w.update_page_cover(PAGE_ID, cover=bad)
+    assert exc.value.outcome == "not_sent" and not notion.requests
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        None,
+        {},
+        {**UPLOAD, "file_upload": {"id": PAGE_ID}},
+        {"type": "file", "file": {}},
+    ],
+)
+def test_uncertain_media(notion, bad):
+    notion.add("PATCH", TRASH, ok({"object": "page", "id": PAGE_ID, "cover": bad}))
+    notion.add(
+        "PATCH",
+        APPEND,
+        ok(
+            listing(
+                [{**block(), "parent": ONE["parent"], "type": "image", "image": bad}]
+            )
+        ),
+    )
+    with open_writer(token=TOKEN) as w:
+        with pytest.raises(WriteError) as exc:
+            w.update_page_cover(PAGE_ID, cover=UPLOAD)
+        assert exc.value.outcome == "unknown" and exc.value.upload_id == BLOCK_ID
+        with pytest.raises(WriteError) as exc:
+            w.append_children(PAGE_ID, children=[{"type": "image", "image": UPLOAD}])
+        assert (exc.value.outcome, exc.value.stage, exc.value.upload_id) == (
+            "unknown",
+            "attach",
+            BLOCK_ID,
+        )
+    assert len(notion.requests) == 2
+
+
+@pytest.mark.parametrize(
+    "kind,builder", [("image", media.image_block), ("file", media.file_block)]
+)
+def test_caption_placement(notion, kind, builder):
+    child = builder(media.UploadReference(BLOCK_ID), caption="Photo")
+    result = {**block(), "parent": ONE["parent"], "type": kind, kind: HOSTED}
+    notion.add("PATCH", APPEND, ok(listing([result])))
+    with open_writer(token=TOKEN) as writer:
+        writer.append_children(PAGE_ID, children=[child])
+    caption = [{"type": "text", "text": {"content": "Photo"}}]
+    expected = {"object": "block", "type": kind, kind: {**UPLOAD, "caption": caption}}
+    assert notion.body(0) == {"children": [expected]}
+
+
+@pytest.mark.parametrize("version", ["2025-09-03", "2026-12-01"])
+@pytest.mark.parametrize("key", ["page_id", "data_source_id"])
+@pytest.mark.parametrize(
+    "uid,extra",
+    [
+        (PAGE_ID, None),
+        (PAGE_ID.replace("-", "").upper(), {}),
+        (page()["id"], {"block_id": BLOCK_ID}),
+        (page()["id"], {"workspace": False}),
+        (page()["id"], {"database_id": BLOCK_ID}),
+        (page()["id"], None),
+        (page()["id"], {}),
+    ],
+)
+def test_files_create_parent(notion, version, key, uid, extra):
+    parent = {key: PAGE_ID}
+    props = {"Files": {"files": [media.files_entry(media.UploadReference(BLOCK_ID))]}}
+    result = {**page(), "id": uid}
+    if extra is not None:
+        result["parent"] = {"type": key, **parent, **extra}
+    notion.add("POST", "/v1/pages", ok(result))
+    with open_writer(token=TOKEN, notion_version=version) as writer:
+        if uid == page()["id"] and (
+            not extra or (key == "data_source_id" and "database_id" in extra)
+        ):
+            assert writer.create_page(parent=parent, raw_properties=props) == result
+        else:
+            with pytest.raises(WriteError) as caught:
+                writer.create_page(parent=parent, raw_properties=props)
+            failure = caught.value
+            assert (failure.kind, failure.outcome) == ("malformed", "unknown")
+            assert (failure.stage, failure.upload_id) == ("attach", BLOCK_ID)
+    assert [(r.method, r.url.path) for r in notion.requests] == [("POST", "/v1/pages")]
+    assert notion.body(0) == {"parent": parent, "properties": props}
+
+
+@pytest.mark.parametrize("creating", [False, True])
+@pytest.mark.parametrize("version", ["2025-09-03", "2026-12-01"])
+def test_incomplete_files_receipt(notion, creating, version):
+    first = BLOCK_ID.replace("-", "").upper()
+    alias = {**UPLOAD, "file_upload": {"id": first}}
+    props = {"Files": {"files": [alias, UPLOAD]}}
+    if creating:
+        notion.add("POST", "/v1/pages", ok(dict(CREATED, has_more=True)))
+    else:
+        notion.add("PATCH", TRASH, ok(dict(page(), id=PAGE_ID, has_more=True)))
+    with (
+        open_writer(token=TOKEN, notion_version=version) as writer,
+        pytest.raises(WriteError) as exc,
+    ):
+        if creating:
+            writer.create_page(parent=PARENT, raw_properties=props)
+        else:
+            writer.update_page_properties(PAGE_ID, raw_properties=props)
+    failure = exc.value
+    assert (failure.stage, failure.upload_id) == ("attach", first)
+    assert failure.outcome == "unknown" and len(notion.requests) == 1
+
+
+@pytest.mark.parametrize("distinct", [False, True])
+def test_nested_attachment_identity(notion, distinct):
+    children = [nested([{"type": "image", "image": UPLOAD}])]
+    if distinct:
+        other = {**UPLOAD, "file_upload": {"id": PAGE_ID}}
+        children.append({"type": "file", "file": other})
+    notion.add("PATCH", APPEND, ok(listing([])))
+    with open_writer(token=TOKEN) as w, pytest.raises(WriteError) as exc:
+        w.append_children(PAGE_ID, children=children)
+    assert (exc.value.stage, exc.value.outcome) == ("attach", "unknown")
+    assert exc.value.upload_id == (None if distinct else BLOCK_ID)
+    assert len(notion.requests) == 1
+
+
+def test_equivalent_upload_receipt(notion):
+    alias = BLOCK_ID.replace("-", "").upper()
+    cover = {**UPLOAD, "file_upload": {"id": alias}}
+    receipt = {"object": "page", "id": PAGE_ID, "cover": cover}
+    notion.add("PATCH", TRASH, ok(receipt))
+    with open_writer(token=TOKEN) as w:
+        assert w.update_page_cover(PAGE_ID, cover=UPLOAD) == receipt
+    assert notion.body(0) == {"cover": UPLOAD}
+
+
+def test_files_byte_limit(notion):
+    props = {"Files": {"files": [UPLOAD]}, "Other": {"text": "x" * 499_990}}
+    with open_writer(token=TOKEN) as w:
+        with pytest.raises(WriteError) as exc:
+            w.update_page_properties(PAGE_ID, raw_properties=props)
+        assert exc.value.outcome == "not_sent"
+        with pytest.raises(WriteError) as exc:
+            w.create_page(parent=PARENT, raw_properties=props)
+        assert exc.value.outcome == "not_sent"
+    assert not notion.requests
 
 
 class DisguisedInt(int):

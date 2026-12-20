@@ -123,7 +123,37 @@ def spans(values: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     raise failure
 
 
+def filename(value: object) -> str:
+    name = _bounded_string(value, 900)
+    if (
+        not name.isprintable()
+        or not name.strip()
+        or name in {".", ".."}
+        or any(c in name for c in '/\\"')
+        or len(name.encode()) > 900
+    ):
+        raise ValueError
+    return name
+
+
+def cover(value: object) -> dict[str, Any]:
+    fields = _fields(value, {"type", "file_upload"})
+    if _bounded_string(fields.get("type"), 11) != "file_upload":
+        raise ValueError
+    inner = _fields(fields.get("file_upload"), {"id"})
+    uid = _bounded_string(inner.get("id"), 36)
+    if not _checks.is_object_id(uid):
+        raise ValueError
+    return {"type": "file_upload", "file_upload": {"id": uid}}
+
+
 def _content(kind: str, data: object, *, creating: bool) -> None:
+    if creating and kind in ("file", "image") and isinstance(data, dict):
+        placement = data.copy()
+        if "caption" in placement:
+            spans(placement.pop("caption"))
+        cover(placement)
+        return
     if kind not in _TEXT or not isinstance(data, dict) or not data:
         raise ValueError
     allowed = {"rich_text", "color"}

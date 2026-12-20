@@ -9,6 +9,7 @@ import httpx
 import pytest
 
 from notion_core import Reader, ReadError, _reader, open_reader
+from notion_core.writes import WriteError, open_writer
 from tests.conftest import MakeReader
 from tests.fake_notion import (
     BLOCK_ID,
@@ -25,6 +26,50 @@ from tests.fake_notion import (
     page,
 )
 
+
+@pytest.mark.usefixtures("make_reader")
+@pytest.mark.parametrize("version", ["2025-09-03", "2026-12-01"])
+def test_interrupted_stream(notion, monkeypatch, version):
+    monkeypatch.setattr("notion_core._uploads._SINGLE", 4)
+    monkeypatch.setattr("notion_core._uploads._PART", 2)
+    pending = {"object": "file_upload", "id": BLOCK_ID, "status": "pending"}
+    notion.add("POST", "/v1/file_uploads", ok(pending))
+    notion.add("POST", f"/v1/file_uploads/{BLOCK_ID}/send", ok(pending))
+
+    class Stream:
+        closed = False
+        reads = 0
+
+        def read(self, n):
+            self.reads += 1
+            if self.reads > 1:
+                raise OSError(TOKEN)
+            return b"ab"
+
+        def close(self):
+            self.closed = True
+
+    source = Stream()
+    with (
+        open_writer(token=TOKEN, notion_version=version) as w,
+        pytest.raises(WriteError) as exc,
+    ):
+        w.upload_file(source, filename="a.png", content_type="image/png", size=5)
+    e = exc.value
+    assert (e.kind, e.outcome, e.stage, e.upload_id, e.part_number) == (
+        "invalid",
+        "not_sent",
+        "read",
+        BLOCK_ID,
+        2,
+    )
+    assert e.__context__ is None and not source.closed
+    assert len(notion.requests) == 2
+    with pytest.raises(WriteError) as exc:
+        w.upload_file(source, filename="a.png", content_type="image/png", size=5)
+    assert exc.value.kind == "closed" and source.reads == 2
+
+
 CHILDREN = f"/v1/blocks/{BLOCK_ID}/children"
 
 ALL_READS = {
@@ -32,6 +77,7 @@ ALL_READS = {
     "get_data_source": lambda r: r.get_data_source(DATA_SOURCE_ID),
     "get_page": lambda r: r.get_page(PAGE_ID),
     "get_block": lambda r: r.get_block(BLOCK_ID),
+    "get_file_upload": lambda r: r.get_file_upload(BLOCK_ID),
     "get_document": lambda r: r.get_document(PAGE_ID),
     "query_pages": lambda r: r.query_pages(DATA_SOURCE_ID),
     "iter_block_children": lambda r: r.iter_block_children(BLOCK_ID),

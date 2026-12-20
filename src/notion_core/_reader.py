@@ -246,6 +246,13 @@ class Reader:
         response = self._send(partial(self._sdk.pages.retrieve, page_id))
         return _responses.single(response, "page")
 
+    def get_file_upload(self, upload_id: str) -> dict[str, Any]:
+        """Retrieve raw upload state, including failed and expired uploads."""
+        self._ensure_open()
+        target = _checks.object_id(upload_id, "upload_id", self._token)
+        response = self._send(partial(self._sdk.file_uploads.retrieve, target))
+        return _responses.file_upload(response, self._token, target)
+
     def get_block(self, block_id: str) -> dict[str, Any]:
         """Retrieve a single raw block, checking its identity and type envelope."""
         self._ensure_open()
@@ -372,6 +379,8 @@ class Reader:
             response = self._send(partial(fetch, cursor))
             if cursor is None and single and _responses.is_object(response, item_type):
                 _responses.check_request_status(response)
+                if item_type == "property_item" and response.get("type") == "files":
+                    _responses.check_terminal(response)
                 yield response, [response]
                 return
             items, cursor = _responses.batch(

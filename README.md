@@ -10,7 +10,7 @@ pacing, and one exception type with a stable `kind`. Raw methods return
 Notion's JSON as plain dicts. Schema inspection and conversion are opt-in.
 
 A separate writer creates pages, updates properties, appends and edits native
-blocks, and trashes or restores pages without retries.
+blocks, uploads and attaches files, and trashes or restores pages without retries.
 Use notion-client directly for other writes, async, or endpoints this
 library does not cover.
 
@@ -188,6 +188,43 @@ uncertain write reconcile separately with `reader.get_block(block_id)`,
 `iter_block_children` or `get_page`; never automatically replay a mutation.
 See [native content limits and positioning](docs/reference.md#native-content).
 
+## Uploading and attaching a file
+
+Pass an open binary stream. You own it; the writer reads from its current
+position and leaves it open. For a non-seekable stream supply the exact
+remaining byte count as `size=`.
+
+```python
+import os
+
+from notion_core import media
+from notion_core.writes import open_writer
+
+with open_writer(token=os.environ["NOTION_TOKEN"]) as writer:
+    upload = writer.upload_file(
+        stream, filename="overview.png", content_type="image/png"
+    )
+    image = media.image_block(upload, caption="Project overview")
+    writer.append_children(page_id, children=[image])
+```
+
+Uploading alone does not attach anything. Attach within one hour. Instead
+of an image block, use `media.file_block(upload)` for a file block, or
+choose one of these page updates inside the writer context:
+
+```python
+writer.update_page_cover(page_id, cover=media.page_cover(upload))
+# Or replace the entire Files list:
+writer.update_page_properties(
+    page_id,
+    raw_properties={"Files": {"files": [media.files_entry(upload, name="Overview")]}},
+)
+```
+
+After an interruption check `WriteError.stage` and `upload_id` before
+acting. Never automatically repeat the upload or attachment. See
+[upload limits, expiry and recovery](docs/reference.md#file-uploads).
+
 ## Updating page properties
 
 With update access, supply only the properties to change:
@@ -209,7 +246,8 @@ reads, redirects or retries.
 
 Catch `WriteError` from `notion_core.writes` and check `outcome` first:
 
-- `not_sent`: the call failed locally, before sending.
+- `not_sent`: this step failed locally, before sending. Previous steps of a
+  multipart upload may already have succeeded.
 - `rejected`: Notion refused the request. For `kind == "limited"`, defer
   work and respect `retry_after` (seconds, if supplied).
 - `unknown`: the write may have succeeded, even for `transient` or `limited`
@@ -262,6 +300,7 @@ documented error code, such as `object_not_found`, or `None`) and
 | `get_schema(source_id)` | A checked `Schema` snapshot of one data source |
 | `get_page(page_id)` | The page object |
 | `get_block(block_id)` | A single block with matching identity |
+| `get_file_upload(upload_id)` | Raw upload state with matching identity, not an attachment |
 | `get_document(page_id, *, allow_partial=False, max_depth=32, max_blocks=5000, max_requests=200)` | One detached `Document` with native properties and nested blocks |
 | `query_pages(data_source_id, *, filter=None, sorts=None)` | An iterator over the matching pages. `filter` and `sorts` are copied when you call it |
 | `iter_block_children(block_id, *, page_size=100)` | An iterator over the direct children of a block or page. It does not recurse |
@@ -308,6 +347,8 @@ Python 3.11 to 3.14, notion-client 3.1 and later 3.x, httpx 0.28.1 and later
 - `validate`, `encode`, `decode` and `DateRange` in `notion_core.values`;
 - `text`, `paragraph`, `heading`, `bulleted_item`, `numbered_item`, `to_do`,
   `quote` and `divider` in `notion_core.blocks`;
+- `UploadReference`, `image_block`, `file_block`, `files_entry` and `page_cover`
+  in `notion_core.media`;
 - `open_writer`, `Writer` (as a type) and `WriteError` in `notion_core.writes`.
 
 Modules starting with `_` are internal. Before 1.0 a minor

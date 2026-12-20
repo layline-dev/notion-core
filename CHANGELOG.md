@@ -8,6 +8,11 @@ All notable changes to this project are recorded here. The format follows
 
 ### Added
 
+- `Writer.upload_file()` for binary streams, `Reader.get_file_upload()` for
+  upload state, `notion_core.media` placement builders and
+  `Writer.update_page_cover()`. Each upload and attachment step is attempted
+  at most once. Page creates and property updates now enforce the 500,000-byte
+  JSON request limit even without children.
 - `notion_core.blocks` builders, `Reader.get_block()` and single-attempt
   `Writer` methods for initial page children, appending children, updating a
   block and moving a page to or from trash.

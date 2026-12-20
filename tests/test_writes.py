@@ -51,6 +51,8 @@ def test_public_surface() -> None:
         "set_page_in_trash",
         "create_page",
         "update_page_properties",
+        "upload_file",
+        "update_page_cover",
     }
     update = inspect.signature(Writer.update_page_properties).parameters
     assert list(update) == ["self", "page_id", "raw_properties"]

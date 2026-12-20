@@ -41,7 +41,12 @@ import notion_core
 from notion_core.document import Block, Document, DocumentIssue
 assert notion_core.Document is Document
 assert "notion_core.writes" not in sys.modules
-loaded = sorted(m for m in sys.modules if m.split(".")[0] == "django")
+from notion_core import media
+assert sorted(media.__all__) == [
+    "UploadReference", "file_block", "files_entry", "image_block", "page_cover"
+]
+assert "notion_core.writes" not in sys.modules
+loaded = sorted(m for m in sys.modules if m.split(".")[0] in {"django", "wagtail"})
 assert not loaded, loaded
 assert not tried, tried
 """
