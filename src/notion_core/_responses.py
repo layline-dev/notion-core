@@ -235,7 +235,24 @@ def batch(
         # missing one must not pass as `skip` when `skip` is None.
         elif not isinstance(kind, str) or kind != skip:
             raise malformed(f"Notion's list holds an item that is not a {item_type}.")
-    return items, _next_cursor(response, has_more, seen, token)
+    cursor = _next_cursor(response, has_more, seen, token)
+    if not has_more:
+        _check_terminal_metadata(response)
+        descriptor = response.get("property_item")
+        if item_type == "property_item" and isinstance(descriptor, dict):
+            check_request_status(descriptor)
+            _check_terminal_metadata(descriptor)
+        for item in items:
+            check_request_status(item)
+            _check_terminal_metadata(item)
+    return items, cursor
+
+
+def _check_terminal_metadata(value: dict[str, Any]) -> None:
+    # Only the immediate metadata describes this batch, not nested property values.
+    check_terminal(value)
+    if any(value.get(key, False) is not False for key in ("partial", "is_partial")):
+        raise malformed("Notion's final batch indicates partial results.")
 
 
 def _next_cursor(
@@ -322,9 +339,13 @@ def view(
     layout: str | None = None,
     reference: bool = False,
     writing: bool = False,
+    reserved: frozenset[UUID] = frozenset(),
 ) -> dict[str, Any]:
     item = single(response, "view")
-    check_terminal(item)
+    if reserved:  # Only linked creates reserve the page and source IDs.
+        _check_terminal_metadata(item)
+    else:
+        check_terminal(item)
     uid = _identity(item.get("id"), token, target)
     if "view_id" in item:
         _identity(item["view_id"], token, item["id"])
@@ -337,6 +358,8 @@ def view(
     kind = item.get("type")
     if (
         uid == database
+        or uid in reserved
+        or database in reserved
         or (layout is not None and kind != layout)
         or (writing and kind not in ("table", "board", "timeline"))
         or (

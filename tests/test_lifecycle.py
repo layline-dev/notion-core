@@ -85,7 +85,13 @@ def test_closed_provisioning_writer(notion):
         lambda: w.create_view(
             database_id=DATABASE_ID, data_source_id=DATA_SOURCE_ID, raw_view={}
         ),
+        lambda: w.create_linked_view(
+            parent_page_id=PAGE_ID, data_source_id=DATA_SOURCE_ID, raw_view={}
+        ),
         lambda: w.update_view(BLOCK_ID, raw_changes={}),
+        lambda: w.update_schema(
+            DATA_SOURCE_ID, expected=None, additions={}, updates={}
+        ),
     ):
         with pytest.raises(WriteError) as exc:
             call()

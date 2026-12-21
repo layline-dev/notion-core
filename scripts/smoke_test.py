@@ -30,6 +30,7 @@ socket.create_connection = socket.getaddrinfo = refuse
 assert "notion_core" not in sys.modules, "notion_core imported before the guard"
 
 import importlib.util  # noqa: E402
+import inspect  # noqa: E402
 import json  # noqa: E402
 from importlib import metadata  # noqa: E402
 from io import BytesIO  # noqa: E402
@@ -39,13 +40,34 @@ from unittest import mock  # noqa: E402
 import httpx  # noqa: E402
 
 import notion_core  # noqa: E402
-from notion_core import _reader, blocks, media, values  # noqa: E402
+from notion_core import _reader, blocks, bulk, media, values  # noqa: E402
 from notion_core.writes import WriteError, Writer, open_writer  # noqa: E402
 
 location = Path(notion_core.__file__).resolve()
 assert "site-packages" in location.parts, f"imported from the source tree: {location}"
 assert (location.parent / "py.typed").exists(), "py.typed missing from the wheel"
-assert notion_core.__version__ == metadata.version("notion-core") == "0.2.0"
+assert notion_core.__version__ == metadata.version("notion-core") == "0.3.0"
+assert sorted(bulk.__all__) == [
+    "AppendChildren",
+    "Batch",
+    "Create",
+    "CreateLinkedView",
+    "CreateView",
+    "Report",
+    "Result",
+    "Update",
+    "UpdateBlock",
+    "UpdateSchema",
+    "UpdateView",
+    "prepare",
+]
+for name in bulk.__all__:
+    assert callable(getattr(bulk, name))
+for method in (notion_core.Reader.get_page, notion_core.Reader.query_pages):
+    selector = inspect.signature(method).parameters["filter_properties"]
+    assert selector.kind is inspect.Parameter.KEYWORD_ONLY and selector.default is None
+assert callable(Writer.update_schema)
+assert callable(Writer.create_linked_view)
 assert importlib.util.find_spec("django") is None, "django is installed"
 
 DATABASE_ID = "00000000-0000-4000-8000-0000000000d1"

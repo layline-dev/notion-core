@@ -245,6 +245,7 @@ def _decode(prop: dict[str, Any]) -> object:
     if (
         prop.get("has_more", False) is not False
         or prop.get("next_cursor") is not None
+        or prop.get("next_url") is not None
         or prop.get("incomplete_reason") is not None
     ):
         raise ValueError("Incomplete property.")

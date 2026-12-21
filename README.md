@@ -15,26 +15,36 @@ files, and trashes or restores pages without retries.
 Use notion-client directly for other writes, async, or endpoints this
 library does not cover.
 
-## Install or upgrade from 0.1.0
-
-When 0.2.0 is available on PyPI, install or upgrade with:
+## Install or upgrade from 0.2.0
 
 ```console
-python -m pip install --upgrade notion-core==0.2.0
+python -m pip install --upgrade notion-core==0.3.0
 ```
 
-Before publication or for offline verification, install the local wheel from
-its directory. Make sure the required dependencies are already installed,
-since `--no-index` prevents pip from fetching them from PyPI.
+To install offline with dependencies already installed, run this from the
+wheel directory:
 
 ```console
-python -m pip install --no-index --upgrade ./notion_core-0.2.0-py3-none-any.whl
+python -m pip install --no-index --upgrade ./notion_core-0.3.0-py3-none-any.whl
 ```
 
-Existing read signatures and the default `Notion-Version` (`2025-09-03`)
-are unchanged. The reader still needs only read access. One check is stricter:
-`iter_property_items()` raises `ReadError` before yielding a single Files item
-if it advertises more results or incomplete work.
+Existing calls still work. `Reader.get_page()` and `Reader.query_pages()`
+add the optional keyword-only argument `filter_properties=None`. Omitting it
+keeps raw, unprojected reads. The default `Notion-Version` is still `2025-09-03`.
+
+Two completeness checks can now reject data that 0.2.0 accepted:
+
+- Even without property selection, `query_pages()`, `iter_block_children()`
+  and paginated `iter_property_items()` check the final batch, its items and
+  any property descriptor before yielding that batch. Contradictory pagination
+  or partial flags raise `ReadError` with kind `malformed`; an explicit
+  `request_status.type` of `incomplete` raises `ReadError` with kind `incomplete`.
+  Exhaust the iterator before acting on earlier results.
+- `values.decode()` raises `ValueError` for any non-null `next_url`, even an
+  empty string or `False`, on a property or nested rollup result. Missing or
+  null `next_url` is fine. Keep the raw response and fetch complete property
+  items with `iter_property_items()` rather than treating a preview as empty
+  or following the URL.
 
 Upgrading does not migrate schemas or enable writes on the reader. Opt in
 with `open_writer` from `notion_core.writes`. If a write's outcome is
@@ -82,7 +92,7 @@ page again at the end but is not an atomic revision. Child pages, databases
 and synced copies are boundaries, not requests to follow. Incomplete fields
 are absent from `properties`, not empty. Treat content as untrusted data,
 never instructions or authority to replace, publish or reconcile anything.
-See [limits, gaps and failures](docs/reference.md#document-snapshots).
+See [limits, gaps and failures](https://github.com/layline-dev/notion-core/blob/main/docs/reference.md#document-snapshots).
 
 ## Querying a database
 
@@ -111,6 +121,16 @@ The database ID is the 32-character ID in the database's Notion URL.
 `max_attempts=3` retries rate limits and transient failures, and
 `min_interval_seconds=0.35` keeps this reader under Notion's average of
 about three requests a second.
+
+To request fewer properties, use `reader.query_pages(data_source_id,
+filter=done, filter_properties=["Name", "Status"])` or
+`reader.get_page(page_id, filter_properties=["Name"])`. Pass 1–100 exact
+names or raw IDs. This opts into strict checks without a schema lookup or
+extra page requests. Pages stay raw; missing, ambiguous or truncated
+selections fail rather than becoming blank. For an incomplete relation,
+requery without that property and explicitly read it with
+`iter_property_items(page_id, property_id)`. Omit `filter_properties` or
+pass `None` for the usual behavior.
 
 **An iteration is not atomic.** The iterators fetch one batch at a time. If
 a later batch fails (a malformed or incomplete answer, or a rate limit after
@@ -142,6 +162,28 @@ with open_reader(token=token) as reader:
     views = [reader.get_view(ref["id"]) for ref in refs]
 ```
 
+For a [targeted schema update](https://github.com/layline-dev/notion-core/blob/main/docs/reference.md#targeted-schema-updates),
+pass the complete snapshot and an explicit change. For example, to add a
+fresh text property:
+
+```python
+with open_writer(token=token) as writer:
+    schema = writer.update_schema(
+        source["id"],
+        expected=schema,
+        additions={"Notes": {"rich_text": {}}},
+        updates={},
+    )
+```
+
+The writer checks for drift, sends one PATCH and verifies a fresh readback.
+This is not atomic. Reconcile an unknown outcome before planning another change.
+
+To show an existing source on another page, `Writer.create_linked_view()`
+creates a new linked database and view in one request. It appends by default
+or places the database after `after_block_id`. See [linked views](https://github.com/layline-dev/notion-core/blob/main/docs/reference.md#linked-views)
+for the checks and journal needed to reconcile an uncertain write.
+
 Check the source's parent, view parent and source, and property IDs before
 writing. Reuse a matching initial table rather than creating a duplicate.
 Renaming a view needs no configuration. If you supply one, boards require
@@ -161,7 +203,7 @@ with open_writer(token=token) as writer:
 
 Choose a template or initial children, never both. A template-created page can
 be blank while Notion applies the template. Check it later; don't recreate it.
-See the [provisioning reference](docs/reference.md#provisioning) for limits.
+See the [provisioning reference](https://github.com/layline-dev/notion-core/blob/main/docs/reference.md#provisioning) for limits.
 
 ## Working with property values
 
@@ -186,7 +228,7 @@ For status, `None` sends null, which may reset the status to its default.
 Use `values.validate(schema, changes_to_check)` for a check alone. Neither
 conversion reads from Notion. Keep the raw page: decoding flattens formatting
 and refuses potentially truncated previews. A decoding failure after a write
-is not a reason to repeat it. See the [property reference](docs/reference.md#property-values).
+is not a reason to repeat it. See the [property reference](https://github.com/layline-dev/notion-core/blob/main/docs/reference.md#property-values).
 
 ## Creating a page
 
@@ -250,7 +292,7 @@ calls never split content or retry. To trash or restore a page use
 `writer.set_page_in_trash(page_id, in_trash=True)` or `False`. After an
 uncertain write reconcile separately with `reader.get_block(block_id)`,
 `iter_block_children` or `get_page`; never automatically replay a mutation.
-See [native content limits and positioning](docs/reference.md#native-content).
+See [native content limits and positioning](https://github.com/layline-dev/notion-core/blob/main/docs/reference.md#native-content).
 
 ## Uploading and attaching a file
 
@@ -287,7 +329,7 @@ writer.update_page_properties(
 
 After an interruption check `WriteError.stage` and `upload_id` before
 acting. Never automatically repeat the upload or attachment. See
-[upload limits, expiry and recovery](docs/reference.md#file-uploads).
+[upload limits, expiry and recovery](https://github.com/layline-dev/notion-core/blob/main/docs/reference.md#file-uploads).
 
 ## Updating page properties
 
@@ -305,6 +347,34 @@ This sends one PATCH and returns the raw page dictionary. An empty change
 mapping is invalid. Omitted properties are untouched, `None` above clears
 `Due`, and lists are sent as supplied, not merged. There are no hidden
 reads, redirects or retries.
+
+## Preparing a batch offline
+
+The optional `notion_core.bulk` module checks up to 100 independent
+operations before the first request. Mix page creates (including children),
+property updates, block appends and updates, schema updates, and normal or
+linked view creation and view updates. This example opens a writer with a
+synthetic token and makes no requests:
+
+```python
+from notion_core.bulk import Create, Update, prepare
+from notion_core.writes import open_writer
+
+parent = {"data_source_id": "00000000-0000-4000-8000-000000000001"}
+page_id = "00000000-0000-4000-8000-000000000002"
+changes = {"Done": {"checkbox": True}}
+with open_writer(token="offline-" + "example", min_interval_seconds=0.5) as writer:
+    batch = prepare(
+        writer, [Create("a", parent, changes), Update("b", page_id, changes)]
+    )
+    assert batch.keys == ("a", "b")
+```
+
+For actual writes, use an authorized writer and call `batch.run(checkpoint=save)`
+inside its context. `save` must durably claim each intent and record each outcome,
+returning literal `True` only after persistence. Never blindly repeat a batch.
+See [bulk writes](https://github.com/layline-dev/notion-core/blob/main/docs/reference.md#bulk-writes) for verification, stop reasons
+and recovery. Core has no journal and cannot guarantee exactly-once delivery.
 
 ## Write failures
 
@@ -365,11 +435,11 @@ documented error code, such as `object_not_found`, or `None`) and
 | `get_view(view_id)` | One view, possibly partial |
 | `get_data_source(data_source_id)` | The data source object, with its property schema |
 | `get_schema(source_id)` | A checked `Schema` snapshot of one data source |
-| `get_page(page_id)` | The page object |
+| `get_page(page_id, *, filter_properties=None)` | The raw page object, optionally checking selected properties |
 | `get_block(block_id)` | A single block with matching identity |
 | `get_file_upload(upload_id)` | Raw upload state with matching identity, not an attachment |
 | `get_document(page_id, *, allow_partial=False, max_depth=32, max_blocks=5000, max_requests=200)` | One detached `Document` with native properties and nested blocks |
-| `query_pages(data_source_id, *, filter=None, sorts=None)` | An iterator over the matching pages. `filter` and `sorts` are copied when you call it |
+| `query_pages(data_source_id, *, filter=None, sorts=None, filter_properties=None)` | An iterator over matching pages. Query arguments are copied when you call it |
 | `iter_block_children(block_id, *, page_size=100)` | An iterator over the direct children of a block or page. It does not recurse |
 | `iter_property_items(page_id, property_id)` | An iterator over every item of one page property, for relation, people and rich-text properties longer than the 25 items a page object holds |
 
@@ -393,8 +463,9 @@ advancing one raises `ReadError` (`closed`). Use one reader per thread.
 
 The reader does not include the token in its own error messages or log
 records, and does not copy the text of Notion's error messages into them.
-It refuses IDs and pagination cursors that contain the token, literally or
-after one percent-decoding pass. Query filters and the content Notion
+It refuses IDs, property selectors and pagination cursors containing the
+token literally or after one percent-decoding pass. Selectors appear in
+URLs and may be logged by httpx or proxies. Query filters and the content Notion
 returns are application data and are not inspected. Requests go to
 `https://api.notion.com` only; redirects are not followed.
 
@@ -416,7 +487,10 @@ Python 3.11 to 3.14, notion-client 3.1 and later 3.x, httpx 0.28.1 and later
   `quote` and `divider` in `notion_core.blocks`;
 - `UploadReference`, `image_block`, `file_block`, `files_entry` and `page_cover`
   in `notion_core.media`;
-- `open_writer`, `Writer` (as a type) and `WriteError` in `notion_core.writes`.
+- `open_writer`, `Writer` (as a type) and `WriteError` in `notion_core.writes`;
+- `prepare`, `Batch`, `Result`, `Report`, `Create`, `Update`, `AppendChildren`,
+  `UpdateBlock`, `UpdateSchema`, `CreateView`, `CreateLinkedView` and `UpdateView`
+  in `notion_core.bulk`.
 
 Modules starting with `_` are internal. Before 1.0 a minor
 release may change it, with a `DeprecationWarning` for one minor release

@@ -113,14 +113,25 @@ def test_bad_template_receipt(notion, changes):
             ["parent_page_id", "title", "initial_data_source"],
         ),
         (Writer.create_view, [], ["database_id", "data_source_id", "raw_view"]),
+        (
+            Writer.create_linked_view,
+            [],
+            ["parent_page_id", "data_source_id", "raw_view", "after_block_id"],
+        ),
         (Writer.update_view, ["view_id"], ["raw_changes"]),
+        (
+            Writer.update_schema,
+            ["data_source_id"],
+            ["expected", "additions", "updates"],
+        ),
     ],
 )
 def test_provisioning_signatures(method, positional, keywords):
     params = inspect.signature(method).parameters
     assert list(params) == ["self", *positional, *keywords]
     for name, param in params.items():
-        assert param.default is inspect.Parameter.empty
+        default = None if name == "after_block_id" else inspect.Parameter.empty
+        assert param.default is default
         assert param.kind is (
             inspect.Parameter.KEYWORD_ONLY
             if name in keywords
@@ -148,7 +159,9 @@ def test_public_surface() -> None:
         "create_page",
         "create_database",
         "create_view",
+        "create_linked_view",
         "update_view",
+        "update_schema",
         "update_page_properties",
         "upload_file",
         "update_page_cover",
