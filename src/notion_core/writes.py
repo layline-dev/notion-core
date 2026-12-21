@@ -6,10 +6,19 @@ from types import TracebackType
 from typing import Any, Literal
 from uuid import UUID
 
-from notion_core import _checks, _failures, _provisioning, _reader, _responses, _uploads
+from notion_core import (
+    _checks,
+    _failures,
+    _provisioning,
+    _reader,
+    _responses,
+    _schema_updates,
+    _uploads,
+)
 from notion_core import _write_payloads as _payloads
 from notion_core._errors import Kind, ReadError
 from notion_core.media import UploadReference
+from notion_core.schema import Schema as _Schema
 
 __all__ = ["WriteError", "Writer", "open_writer"]
 
@@ -138,6 +147,23 @@ def _page(
         if UUID(returned) != UUID(parent[key]):
             raise ValueError
     return page
+
+
+def _append_body(
+    target: str, items: list[dict[str, Any]], after: str | None, version: str
+) -> dict[str, Any]:
+    body: dict[str, Any] = {"children": items}
+    if after is not None:
+        if UUID(after) == UUID(target):
+            raise ValueError
+        if version == "2025-09-03":
+            body["after"] = after
+        elif version == "2026-12-01":
+            body["position"] = {"type": "after_block", "after_block": {"id": after}}
+        else:
+            raise ValueError
+    _payloads.check_size(body)
+    return body
 
 
 class Writer:
@@ -272,6 +298,61 @@ class Writer:
             )
         raise failure
 
+    # Set only for a bulk schema operation. A direct call retains its usual
+    # error mapping and readback behavior.
+    _schema_guard: Callable[[dict[str, Any] | ReadError, bool], None] | None = None
+
+    def _schema_read(self, target: str, *, final: bool) -> _Schema:
+        try:
+            schema = self._session.get_schema(target)
+        except ReadError as exc:
+            if self._schema_guard is not None:
+                self._schema_guard(exc, final)
+            raise
+        if self._schema_guard is not None:
+            self._schema_guard(schema.raw, final)
+        return schema
+
+    def update_schema(
+        self,
+        data_source_id: str,
+        *,
+        expected: _Schema,
+        additions: Mapping[str, Any],
+        updates: Mapping[str, Any],
+    ) -> _Schema:
+        """Check a snapshot, PATCH once, and return a verified fresh snapshot."""
+        self._ensure_open()
+        session = self._session
+        try:
+            target = _checks.object_id(data_source_id, "data_source_id", session._token)
+            plan = _schema_updates.Plan(
+                target, expected, additions, updates, session._token
+            )
+            plan.check(self._schema_read(target, final=False), before=True)
+        except ReadError as exc:
+            failure = WriteError(exc.kind, "not_sent")
+        except Exception:
+            failure = WriteError("invalid", "not_sent")
+        else:
+
+            def receipt(result: object) -> dict[str, Any]:
+                raw = _responses.single(result, "data_source")
+                if self._schema_guard is not None:
+                    self._schema_guard(raw, False)
+                confirmed = plan.check(_Schema(raw))
+                return plan.readback(confirmed, self._schema_read(target, final=True))
+
+            return _Schema(
+                self._write(
+                    lambda: session._sdk.data_sources.update(
+                        target, properties=plan.properties
+                    ),
+                    receipt,
+                )
+            )
+        raise failure
+
     def create_view(
         self, *, database_id: str, data_source_id: str, raw_view: Mapping[str, Any]
     ) -> dict[str, Any]:
@@ -298,6 +379,37 @@ class Writer:
                     data_source_id=source,
                     layout=body["type"],
                     writing=True,
+                ),
+            )
+        raise failure
+
+    def create_linked_view(
+        self,
+        *,
+        parent_page_id: str,
+        data_source_id: str,
+        raw_view: Mapping[str, Any],
+        after_block_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Create a linked database and view on a page in one POST, without reads."""
+        self._ensure_open()
+        session = self._session
+        try:
+            body, reserved = _provisioning.linked_view(
+                parent_page_id, data_source_id, raw_view, after_block_id, session._token
+            )
+        except Exception:
+            failure = WriteError("invalid", "not_sent")
+        else:
+            return self._write(
+                lambda: session._sdk.views.create(**body),
+                lambda result: _responses.view(
+                    result,
+                    session._token,
+                    data_source_id=body["data_source_id"],
+                    layout=body["type"],
+                    writing=True,
+                    reserved=reserved,
                 ),
             )
         raise failure
@@ -433,22 +545,9 @@ class Writer:
         try:
             target = _checks.object_id(parent_id, "parent_id", session._token)
             items = _payloads.children(children)
-            body: dict[str, Any] = {"children": items}
             if after is not None:
                 after = _checks.object_id(after, "after", session._token)
-                if UUID(after) == UUID(target):
-                    raise ValueError
-                version = session._settings.notion_version
-                if version == "2025-09-03":
-                    body["after"] = after
-                elif version == "2026-12-01":
-                    body["position"] = {
-                        "type": "after_block",
-                        "after_block": {"id": after},
-                    }
-                else:
-                    raise ValueError
-            _payloads.check_size(body)
+            body = _append_body(target, items, after, session._settings.notion_version)
             attachments = _attachments(body, session._token)
         except Exception:
             failure = WriteError("invalid", "not_sent")

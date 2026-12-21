@@ -163,3 +163,28 @@ def view(raw: Mapping[str, Any], token: str, *, creating: bool) -> dict[str, Any
         config = body["configuration"]
         _configuration(config, body.get("type", config["type"]), token)
     return body
+
+
+def linked_view(
+    parent_page_id: str,
+    data_source_id: str,
+    raw_view: Mapping[str, Any],
+    after_block_id: str | None,
+    token: str,
+) -> tuple[dict[str, Any], frozenset[UUID]]:
+    """Prepare one complete request and the identities its new IDs cannot reuse."""
+    page = _checks.object_id(parent_page_id, "parent_page_id", token)
+    source = _checks.object_id(data_source_id, "data_source_id", token)
+    inputs = [UUID(page), UUID(source)]
+    placement = {"parent": {"type": "page_id", "page_id": page}}
+    if after_block_id is not None:
+        anchor = _checks.object_id(after_block_id, "after_block_id", token)
+        inputs.append(UUID(anchor))
+        placement["position"] = {"type": "after_block", "block_id": anchor}
+    reserved = frozenset(inputs)
+    if len(reserved) != len(inputs):
+        raise ValueError
+    body = view(raw_view, token, creating=True)
+    body.update(data_source_id=source, create_database=placement)
+    _write_payloads.check_size(body)
+    return body, reserved

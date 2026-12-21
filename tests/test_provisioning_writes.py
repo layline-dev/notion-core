@@ -1,9 +1,12 @@
 """Single-attempt provisioning, through the installed SDK and fake HTTP."""
 
+from typing import Any
+
 import httpx
 import pytest
 
 from notion_core.writes import WriteError, open_writer
+from tests.fake_notion import BLOCK_ID as ANCHOR
 from tests.fake_notion import DATA_SOURCE_ID as SOURCE
 from tests.fake_notion import DATABASE_ID as DB
 from tests.fake_notion import PAGE_ID as PAGE
@@ -53,6 +56,130 @@ BOARD = {
         "group_by": GROUP | {"hide_empty_groups": False},
     },
 }
+
+
+TABLE = {
+    "name": "Related",
+    "type": "table",
+    "filter": {"property": PROP, "relation": {"contains": PAGE}},
+}
+LINK: dict[str, Any] = {
+    "parent_page_id": PAGE,
+    "data_source_id": SOURCE,
+    "raw_view": TABLE,
+}
+
+
+@pytest.mark.parametrize("version", ["2025-09-03", "2026-12-01"])
+@pytest.mark.parametrize("anchor", [None, ANCHOR])
+def test_linked_wire(make_reader, notion, version, anchor):
+    receipt = DETAIL | {
+        "type": "table",
+        "data_source_id": SOURCE.replace("-", "").upper(),
+    }
+    notion.add("POST", "/v1/views", ok(receipt))
+    placement = {"parent": PARENT}
+    args = LINK.copy()
+    if anchor:
+        placement["position"] = {"type": "after_block", "block_id": anchor}
+        args["after_block_id"] = anchor
+    with open_writer(token=TOKEN, notion_version=version) as w:
+        assert w.create_linked_view(**args) == receipt
+    (request,) = notion.requests
+    assert_notion_request(request, "POST", "/v1/views", version=version)
+    assert notion.body(0) == TABLE | {
+        "data_source_id": SOURCE,
+        "create_database": placement,
+    }
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"parent_page_id": "bad"},
+        {"data_source_id": "bad"},
+        {"after_block_id": ""},
+        {"data_source_id": PAGE.upper().replace("-", "")},
+        {"after_block_id": PAGE.upper().replace("-", "")},
+        {"after_block_id": SOURCE.upper().replace("-", "")},
+        {"raw_view": TABLE | {"configuration": {"type": "timeline"}}},
+        {"raw_view": TABLE | {"filter": {"and": []}}},
+        *[
+            {"raw_view": TABLE | {key: OTHER}}
+            for key in (
+                "database_id",
+                "view_id",
+                "data_source_id",
+                "create_database",
+                "parent",
+                "position",
+                "after_block_id",
+            )
+        ],
+    ],
+)
+def test_linked_preflight(writer, notion, override):
+    with pytest.raises(WriteError) as exc:
+        writer.create_linked_view(**(LINK | override))
+    assert (exc.value.kind, exc.value.outcome) == ("invalid", "not_sent")
+    assert not notion.requests
+
+
+@pytest.mark.parametrize("flags", [{}, {"partial": False}, {"is_partial": False}])
+def test_linked_complete_receipt(writer, notion, flags):
+    receipt = DETAIL | {"type": "table"} | flags
+    notion.add("POST", "/v1/views", ok(receipt))
+    assert writer.create_linked_view(**LINK) == receipt
+    assert len(notion.requests) == 1
+
+
+@pytest.mark.parametrize("flag", ["partial", "is_partial"])
+@pytest.mark.parametrize("value", [True, None, 0, "false"])
+def test_linked_partial_receipt(writer, notion, flag, value):
+    notion.add("POST", "/v1/views", ok(DETAIL | {"type": "table", flag: value}))
+    with pytest.raises(WriteError) as exc:
+        writer.create_linked_view(**LINK)
+    assert (exc.value.kind, exc.value.outcome) == ("malformed", "unknown")
+    assert len(notion.requests) == 1
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"type": "timeline"},
+        {"id": "bad"},
+        {"parent": None, "database_id": DB},
+        {"data_source_id": OTHER},
+        {"id": DB.upper().replace("-", "")},
+        *[{"id": uid.upper().replace("-", "")} for uid in (PAGE, SOURCE, ANCHOR)],
+        *[
+            {"parent": DETAIL["parent"] | {"database_id": uid.upper().replace("-", "")}}
+            for uid in (PAGE, SOURCE, ANCHOR)
+        ],
+    ],
+)
+def test_linked_bad_receipt(writer, notion, changes):
+    notion.add("POST", "/v1/views", ok(DETAIL | {"type": "table"} | changes))
+    with pytest.raises(WriteError) as exc:
+        writer.create_linked_view(**LINK, after_block_id=ANCHOR)
+    assert exc.value.outcome == "unknown" and len(notion.requests) == 1
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        ok({k: v for k, v in DETAIL.items() if k != "data_source_id"}),
+        error(503),
+        httpx.ReadTimeout(TOKEN),
+    ],
+)
+def test_linked_uncertain(writer, notion, reply):
+    notion.add("POST", "/v1/views", reply)
+    with pytest.raises(WriteError) as exc:
+        writer.create_linked_view(
+            parent_page_id=PAGE, data_source_id=SOURCE, raw_view=BOARD
+        )
+    assert exc.value.outcome == "unknown" and len(notion.requests) == 1
 
 
 @pytest.fixture
@@ -483,6 +610,7 @@ def test_wrapped_size_checked_before_pacing(writer, notion, clock, monkeypatch):
     for call in (
         database,
         view,
+        lambda w: w.create_linked_view(**LINK, after_block_id=ANCHOR),
         lambda w: w.update_view(VIEW, raw_changes={"name": "X"}),
         lambda w: w.create_page(
             parent={"data_source_id": SOURCE}, raw_properties={}, template_id=OTHER
@@ -492,20 +620,38 @@ def test_wrapped_size_checked_before_pacing(writer, notion, clock, monkeypatch):
             call(writer)
         assert exc.value.outcome == "not_sent"
     assert not clock.sleeps and len(notion.requests) == 1
-    db, created, changed, page = measured
+    db, created, linked, changed, page = measured
+    assert linked == TABLE | {
+        "data_source_id": SOURCE,
+        "create_database": {
+            "parent": PARENT,
+            "position": {"type": "after_block", "block_id": ANCHOR},
+        },
+    }
     assert db["initial_data_source"] == INITIAL and db["parent"] == PARENT
     assert created == BOARD | {"database_id": DB, "data_source_id": SOURCE}
     assert changed == {"name": "X"} and page["template"]["template_id"] == OTHER
 
 
+class Once(dict):
+    def __iter__(self):
+        return iter(tuple(self.keys()))
+
+    def __getitem__(self, key):
+        return self.pop(key)
+
+
+def test_linked_nested_snapshot_once(writer, notion):
+    raw = TABLE | {"filter": Once(property=PROP, relation={"contains": PAGE})}
+    notion.add("POST", "/v1/views", ok(DETAIL | {"type": "table"}))
+    writer.create_linked_view(**(LINK | {"raw_view": raw}))
+    assert notion.body(0) == TABLE | {
+        "data_source_id": SOURCE,
+        "create_database": {"parent": PARENT},
+    }
+
+
 def test_snapshot_once(writer, notion):
-    class Once(dict):
-        def __iter__(self):
-            return iter(tuple(self.keys()))
-
-        def __getitem__(self, key):
-            return self.pop(key)
-
     notion.add("POST", "/v1/views", ok(DETAIL))
     view(writer, Once(BOARD))
     assert notion.body(0) == BOARD | {"database_id": DB, "data_source_id": SOURCE}

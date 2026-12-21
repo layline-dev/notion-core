@@ -38,11 +38,11 @@ def test_reader_contract() -> None:
 
 
 def test_candidate_version() -> None:
-    assert notion_core.__version__ == "0.2.0"
+    assert notion_core.__version__ == "0.3.0"
 
 
 def test_version_matches_the_installed_metadata() -> None:
-    assert metadata.version("notion-core") == "0.2.0"
+    assert metadata.version("notion-core") == "0.3.0"
     assert notion_core.__version__ == metadata.version("notion-core")
 
 
@@ -65,6 +65,8 @@ import notion_core
 from notion_core.document import Block, Document, DocumentIssue
 assert notion_core.Document is Document
 assert "notion_core.writes" not in sys.modules
+assert "notion_core.bulk" not in sys.modules
+assert "notion_core._bulk_operations" not in sys.modules
 from notion_core import media
 assert sorted(media.__all__) == [
     "UploadReference", "file_block", "files_entry", "image_block", "page_cover"

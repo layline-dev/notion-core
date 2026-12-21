@@ -6,7 +6,7 @@ import pytest
 
 from notion_core import Schema
 from notion_core.values import DateRange, decode, encode, validate
-from tests.fake_notion import PAGE_ID
+from tests.fake_notion import PAGE_ID, ok
 from tests.test_schema import prop, source
 
 DAY = date(2026, 1, 1)
@@ -208,6 +208,54 @@ def test_raw_fallback():
 def test_incomplete_or_malformed(entry):
     with pytest.raises(ValueError):
         decode({"X": entry})
+
+
+@pytest.mark.parametrize("next_url", ["https://next.invalid/opaque", "", 0, False])
+@pytest.mark.parametrize(
+    "entry",
+    [wire("files", []), wire("relation", [{"id": PAGE_ID}], has_more=False)],
+)
+def test_decode_rejects_non_null_next_url(entry, next_url):
+    with pytest.raises(ValueError, match="incomplete"):
+        decode({"X": entry | {"next_url": next_url}})
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        wire("array", [], next_url="next"),
+        wire("array", [wire("files", [], next_url=False)]),
+    ],
+)
+def test_decode_rejects_nested_next_url(result):
+    with pytest.raises(ValueError, match="incomplete"):
+        decode({"X": wire("rollup", result)})
+
+
+@pytest.mark.parametrize("meta", [{}, {"next_url": None}])
+def test_decode_complete_files_and_relations(meta):
+    files = [
+        {"name": "a", "type": "external", "external": {"url": "https://a.invalid"}}
+    ]
+    assert decode(
+        {
+            "F": wire("files", files, **meta),
+            "R": wire("relation", [{"id": PAGE_ID}], **meta),
+            "Empty F": wire("files", [], **meta),
+            "Empty R": wire("relation", [], **meta),
+        }
+    ) == {"F": files, "R": [PAGE_ID], "Empty F": [], "Empty R": []}
+
+
+def test_get_page_preserves_next_url_but_decode_rejects_it(notion, make_reader):
+    props = {"F": wire("files", [], next_url="https://next.invalid/opaque")}
+    page = {"object": "page", "id": PAGE_ID, "properties": props}
+    notion.add("GET", f"/v1/pages/{PAGE_ID}", ok(page))
+    raw = make_reader().get_page(PAGE_ID)
+    assert raw == page
+    with pytest.raises(ValueError, match="incomplete"):
+        decode(raw["properties"])
+    assert len(notion.requests) == 1
 
 
 def single(kind, value):

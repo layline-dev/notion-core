@@ -6,6 +6,33 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-20
+
+### Added
+
+- Optional `notion_core.bulk` prepares up to 100 independent page, block,
+  schema and view operations offline. It runs them once with caller-owned
+  checkpoints, reports resource IDs and stops on backpressure, including
+  between the requests of a verified schema update.
+- `Reader.query_pages()` and `Reader.get_page()` accept `filter_properties`
+  to request and check specific page properties by exact name or ID.
+- `Writer.update_schema()` checks a snapshot before one targeted PATCH for
+  rich text, reciprocal self-relations or Status options and verifies a fresh readback.
+- `Writer.create_linked_view()` creates a linked database and view of an
+  existing source on a page, optionally after a specified block, in one POST.
+
+### Fixed
+
+- `values.decode()` now rejects non-null `next_url` markers on properties
+  and nested rollup results, including falsey markers. Handle `ValueError`
+  instead of relying on a potentially truncated value. Raw `get_page()`
+  without property selection still preserves these markers.
+- `query_pages()`, `iter_block_children()` and paginated `iter_property_items()`
+  now reject contradictory completion metadata on the final batch, its items
+  and property descriptors. This applies even without `filter_properties`.
+  Handle `ReadError` (`malformed` or `incomplete`) before using earlier batches;
+  no items from the failing batch are yielded.
+
 ## [0.2.0] - 2026-12-20
 
 ### Changed
@@ -78,6 +105,7 @@ First release.
 - `trust_env` (default `False`) to let httpx read proxy and certificate
   settings from the environment.
 
-[Unreleased]: https://github.com/layline-dev/notion-core/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/layline-dev/notion-core/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/layline-dev/notion-core/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/layline-dev/notion-core/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/layline-dev/notion-core/releases/tag/v0.1.0

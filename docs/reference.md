@@ -64,6 +64,48 @@ when `query_pages()` is called. That means:
 Filters, sorts and the content Notion returns are application data. The
 reader does not inspect them for secrets.
 
+## Selecting page properties
+
+`Reader.query_pages` and `Reader.get_page` accept keyword-only
+`filter_properties: Sequence[str] | None = None`. Omit it or pass `None`
+for unchanged requests and checks. Selection limits the properties requested,
+not the rows: use Notion's `filter` and `sorts` as usual. There is no schema
+lookup, per-row GET or local trimming of extra fields.
+
+Pass 1–100 distinct nonblank strings, not a single string or bytes. The
+retrieve limit of 100 is also a conservative library limit for queries.
+Use exact names or IDs as returned, including case, spaces and percent
+escapes. The reader snapshots the sequence at call time and rejects invalid
+Unicode, controls and the token (including after one percent-decoding pass).
+The SDK sends each string as a repeated URL query parameter on every cursor
+and retry, not in JSON. For example, `%3AUPa` becomes `%253AUPa` on the
+wire so one query decoding pass recovers the original ID.
+
+Before yielding any page of each batch, even an intermediate one, the reader
+checks page UUIDs for duplicates across the query and verifies the data
+source parent. A single page must match the requested UUID. Each selector
+must match exactly one property by name or raw ID; two selectors cannot
+identify the same property. On both reads, no other property on the page
+may share a selected raw ID. Throughout a query, including within a batch,
+each selector must resolve to the same exact raw ID and property type.
+Selecting by ID allows the display name to change. Missing, ambiguous or
+malformed selections fail the read rather than counting as blank. Returned
+pages stay raw, including unrelated extra properties, null, false, zero and
+empty values. An empty query cannot confirm selectors.
+
+Explicit partial or incomplete results, contradictory cursors and ambiguous
+previews fail the read. Selected relations require `has_more: false` and
+valid page IDs. Title, rich text, people and rollup arrays at or above 25
+items also need an explicit false flag. These checks are not a decoder or
+a guarantee that complex rollups are complete or hidden data is visible.
+If a preview is insufficient, requery with a narrower selection to obtain
+page IDs, then explicitly exhaust `iter_property_items(page_id, property_id)`
+for the affected property using its raw ID.
+
+Exhaust the entire query before acting: earlier batches cannot be recalled.
+For Notion's 10,000-result limit the reader uses `request_status`, not a
+row count. It never partitions a query automatically.
+
 ## Response checks
 
 Each answer is checked before anything in it is returned.
@@ -89,7 +131,15 @@ Each answer is checked before anything in it is returned.
   encoded as UTF-8, has not been seen before in the same iteration, and
   does not contain the token as given or once percent-decoded. The cursor
   is sent exactly as received. With `has_more` false, `next_cursor` must be
-  null or absent.
+  null or absent. For queries, block children and property lists, the final
+  batch, its returned items and any property descriptor must not advertise
+  more results: `next_cursor`, `next_url` and `incomplete_reason` must be
+  null or absent, and `has_more`, `partial` and `is_partial` must be false
+  when present. The same `request_status` checks apply to these items and
+  descriptors. These general checks do not inspect nested property values;
+  explicit property selection adds the checks above. An
+  intermediate property descriptor may include `next_url`; the reader
+  follows only the list cursor, never the URL.
 - `request_status`, when present at the top level of an answer (a list, a
   single object, or a single property item), must indicate completion and
   must not contain a non-null `incomplete_reason`. On reads, a status type
@@ -158,8 +208,9 @@ and the pages of an iteration. Readers do not share pacing.
   Notion's message text.
 - The SDK's logger is created outside the logging tree, with a handler that
   discards every record. It never reaches your handlers.
-- httpx logs each request line at `INFO`; it holds object IDs, property IDs
-  and cursors, which is why IDs and cursors carrying the token are refused.
+- httpx logs each request line at `INFO`; it can include object IDs, property
+  names and IDs, and cursors. Selectors are visible in URLs, including to
+  proxies. Avoid sensitive names or redact request logs.
   httpcore logs connection steps and the status and headers of each
   response at `DEBUG`. Configure those loggers as your application needs.
 
@@ -240,6 +291,74 @@ against the 500,000-byte limit before pacing. As with other writes, record
 receipts and unknown outcomes separately; never replay an uncertain operation.
 A successful response does not establish permissions, membership, saved
 settings or business correctness. All comparisons and next steps are yours.
+
+### Linked views
+
+`Writer.create_linked_view(*, parent_page_id, data_source_id, raw_view,
+after_block_id=None)` creates a new linked database on the page and a view
+of an existing source. It sends one `POST /v1/views` without reading first.
+Omit the anchor to append. Otherwise `create_database.position` specifies
+`{"type": "after_block", "block_id": …}`. Keep routing out of `raw_view`;
+the same layout, filter, sort and configuration rules as `create_view` apply.
+For example, a table can use `filter={"property": relation_property_id,
+"relation": {"contains": page_id}}` with a page UUID.
+
+Before sending, verify the page, the anchor's membership among its direct
+children, the source, and any relation property, target and predicate. Save
+an ordered baseline of the page's children and relevant views and journal
+intent before dispatch. Page, source, anchor (if supplied), new view and
+new database IDs must all be distinct, ignoring case and UUID dashes.
+
+Journal the returned view `id` and linked `parent.database_id`. The receipt
+must match the layout and explicitly identify the requested `data_source_id`.
+Read back the parent's children to check placement, then verify the linked
+view's source, saved predicate and actual result membership. A malformed or
+source-less receipt leaves the outcome `unknown`. Reconcile against the
+baseline; never replay the POST on uncertainty or a failed readback.
+
+## Targeted schema updates
+
+`Writer.update_schema(data_source_id, *, expected, additions, updates)` takes
+an active, complete `Schema` with a database parent and one title. Both
+mappings are required; one may be empty. Supply only the following changes:
+
+- Key additions by fresh name. Use `{"rich_text": {}}` with an optional
+  string `description`, or add a reciprocal self-relation with one forward
+  entry: `{"relation": {"data_source_id": source_id, "type": "dual_property",
+  "dual_property": {"synced_property_name": "Other"}}}`. Reserve both names;
+  do not send the reverse entry. Both new IDs, targets and reciprocal names
+  and IDs are checked.
+- Key updates by exact property ID, including percent escapes, not name.
+  Avoid collisions with names, IDs and decoded aliases. For rich text send
+  only a new `name`, `description` or both. No nulls, deletion, type changes
+  or rewiring.
+- For Status send an option delta, e.g. `{"status": {"options":
+  [{"id": existing_id, "color": "blue"}, {"name": "New", "color": "green",
+  "group": "To-do"}]}}`. Existing IDs accept color, description or an
+  explicit group move. New options require a unique trimmed name (ignoring
+  case), color and group; description is optional. Groups must resolve to
+  `To-do`, `In progress` or `Complete`. Every option must belong to exactly
+  one group. The edited status must expose `default_option` as an exact
+  option name or null. Both responses must preserve that value and the
+  relative order of options that stay in each group.
+  The PATCH includes every retained ID in order with only explicit
+  edits, then the additions (1,000 total maximum). No option renames,
+  removal, group definitions or default changes. The global option order can
+  differ between responses, but each new name must keep its assigned ID.
+
+The complete `expected` snapshot and the PATCH body are each limited to
+500,000 bytes of encoded JSON. Invalid inputs fail locally.
+
+In the writer session a GET checks the parent,
+active state and full property definitions against `expected`. Drift or a
+failed preflight means `not_sent`. One PATCH follows, then a GET after a
+complete, matching receipt. Only the verified readback is returned as a
+`Schema`. This is not compare-and-swap: concurrent edits can race the PATCH.
+Serialize writers where possible. A definitive rejection is `rejected`;
+a lost response or failed verification is `unknown`. Never replay blindly.
+Save the baseline and intent, fetch the current schema, compare IDs and
+configurations and decide in the consuming application how to reconcile
+local customizations. Core does not choose a merge policy.
 
 ## Page creation
 
@@ -416,6 +535,116 @@ After an unknown update, use a separate `Reader.get_page(page_id)` and verify
 identity and the affected values, fetching complete property items as needed.
 If they match, do not repeat the write. Stop on conflict, incomplete data or
 failed readback; never automatically replay the PATCH.
+
+## Bulk writes
+
+Import `Create`, `Update` and `prepare` from `notion_core.bulk`. Use one open
+`Writer` on one thread, with `min_interval_seconds >= 1 / 3`. Pacing is shared
+with other writes on that writer, not coordinated across clients. Do not use
+it concurrently or from hooks. The caller owns and closes the writer.
+
+`prepare(writer, items) -> Batch` consumes 1–100 independent items in order,
+snapshotting each before advancing the iterable. It makes no requests. Inspect
+`batch.keys` (a tuple) for a dry run. An invalid plan raises a redacted
+`WriteError` (`invalid`, `not_sent`); no valid prefix is sent.
+
+Import the frozen inputs from the same module. Each takes a key followed by
+arguments for the corresponding `Writer` method:
+
+- `Create(key, parent, raw_properties, children=None)` requires exactly
+  `{"data_source_id": id}`. Children go in the same POST, not a later append.
+  `Update(key, page_id, raw_properties)` patches page properties. Both require
+  nonempty property mappings.
+- `AppendChildren(key, parent_id, children, after=None)` appends one ordered
+  group to a page or block. `UpdateBlock(key, block_id, raw_block)` patches
+  one block. The same native content and revision-specific placement rules apply.
+- `UpdateSchema(key, data_source_id, expected, additions, updates)` requires
+  a `Schema` snapshot. Preparation validates the change locally. Only after
+  the intent checkpoint does Writer GET the current schema, check for drift,
+  PATCH once, validate the receipt and verify a fresh GET. Drift before the
+  PATCH means `not_sent`; a failed readback means `unknown`.
+- `CreateView(key, database_id, data_source_id, raw_view)`,
+  `CreateLinkedView(key, parent_page_id, data_source_id, raw_view, after_block_id=None)`
+  and `UpdateView(key, view_id, raw_changes)` each make one mutation.
+
+Use stable, opaque, non-sensitive plain string keys matching
+`[A-Za-z0-9][A-Za-z0-9_.-]{0,63}`. Keys are unique and case-sensitive.
+Distinct keys can create multiple pages or views for the same source. Update
+one target at most once. UUID comparisons ignore dashes and case; resource
+roles must agree. No dependent chains, templates, uploads, `file_upload`
+attachments or deletions. The individual validators and 500,000-byte wire
+limit apply to each request. Keys, IDs and payload strings must not contain
+the writer token directly or after one URL decode. You own approvals,
+customization, business rules, verification policy and durable storage.
+
+`batch.run(*, checkpoint, verify=None) -> Report` consumes the batch once,
+even on cancellation or interruption. Copies share that guard. Reentry or
+reuse raises `WriteError` (`invalid`, `not_sent`) for the new call only.
+`checkpoint` must be callable, and `verify` must be callable or `None`.
+Invalid hooks raise the same sanitized `WriteError` (`invalid`, `not_sent`)
+before any hook or request runs. No reads beyond the schema checks above,
+redirects, automatic retries, rollback or reconciliation.
+
+1. `checkpoint(result)` receives an `in_flight` intent before each operation.
+   Validate it against your exact durable plan and atomically claim the key
+   across runs. Return literal `True` only after durable storage. Refuse
+   duplicates. A refusal here means no dispatch for that item.
+2. Core calls the corresponding `Writer` method once, then checkpoints the
+   outcome before proceeding. Success requires terminal, non-partial receipts
+   with matching IDs. Bulk requires an explicit create parent, an ordered
+   receipt for each appended block and a source and database for every view.
+   On a resource, its parent, list envelope and any `request_status`,
+   `partial`, `is_partial`, `incomplete` and `is_incomplete` must be absent
+   or literal `false`. Each supplied status must indicate completion.
+   A workspace, page or block parent conflicts with a page's top-level
+   `data_source_id` or `database_id`. Newly created IDs cannot repeat or
+   collide with existing resources. After mutation dispatch, violations mean
+   `unknown`. A receipt alone does not establish persistence.
+3. On success without a stop signal, optional `verify(result)` performs your
+   independent readback. Return literal `True` only for a complete match.
+   Core checkpoints the success again with verification `passed` or `failed`
+   before continuing. Failure does not erase the successful ID or allow replay.
+
+`Report.results` is an ordered tuple of frozen `Result` records:
+`key`, `outcome` (`success`, `rejected`, `unknown`, `not_sent`; `in_flight`
+only for intent), `page_id`, `kind`, `status`, `code` (writer error metadata),
+`retry_after` (seconds), `verification` (caller hook only), `block_ids`,
+`view_id`, `database_id`, `data_source_id` and `backpressure`. Updates include
+known target IDs even before dispatch. Successful appends return top-level
+block IDs in receipt order; block updates return a one-element tuple. Page
+creates return the page ID, not child IDs. Successful views include the
+view, database (new for a linked view) and source IDs. Schema success includes
+source and database IDs and always requires Writer's readback, even without
+an optional hook. Unavailable IDs are `None` or `()` for blocks. Unattempted
+items are `not_sent` without hooks. No properties, messages or raw receipts
+are included.
+
+Check `backpressure` independently of the stop reason, even after a failed
+checkpoint or uncertain mutation. A rate limit or any Retry-After header,
+including a malformed one on a successful response, sets this flag and stops
+further requests and verification hooks. For schema updates, a signal on the
+preflight GET prevents the PATCH (`not_sent`). A signal on a successful PATCH
+prevents readback (`unknown`); a verified final GET still yields `success`.
+
+`Report.stop_reason` is:
+
+- `None` when traversal finished, possibly with rejected rows. Only a
+  definitive 400 `validation_error` permits continuing after a rejection.
+- `unknown` for uncertain writes, including timeouts, 408, 5xx, unexpected
+  dispatch exceptions and malformed receipts, even if rate limited.
+- `limited` for other 429, limited or Retry-After responses. Even a malformed
+  header stops execution. Respect the full reported delay before scheduling
+  further work. A missing or unrepresentable delay is not permission to retry.
+- `failed` for other writer failures, including permission or local failures.
+- `checkpoint` or `verification` for an ordinary hook exception or anything
+  other than literal `True`. Checkpoint failure takes precedence over other
+  stop reasons; inspect the observed outcome and delay separately.
+
+`KeyboardInterrupt` and `SystemExit` propagate. Treat any unmatched durable
+intent as unknown. Core stores no journal and offers no exactly-once guarantee.
+Reconcile independently; skip completed and unresolved keys. Prepare only a
+fresh reconciled subset. Never infer safe replay from missing acknowledgement,
+failed verification, a cleanup error or absence of a report.
 
 ## Document snapshots
 
@@ -599,7 +828,7 @@ use `iter_property_items` explicitly and inspect the complete raw results.
 
 ## What it does not do
 
-- Reparent pages, change block types, archive blocks, edit schemas or download files.
+- Reparent pages, change block types, archive blocks, replace schemas or download files.
 - Talk to anything but `https://api.notion.com`, follow redirects, or accept
   a URL, an HTTP client or a transport.
 - Expand referenced pages or synced sources, convert to Markdown or cache.

@@ -379,6 +379,97 @@ def test_an_unencodable_cursor_is_malformed_before_its_batch(
     assert len(notion.requests) == 1
 
 
+@pytest.mark.parametrize("late", [False, True])
+@pytest.mark.parametrize(
+    ("name", "location"),
+    [
+        ("query", "list"),
+        ("query", "item"),
+        ("property", "list"),
+        ("property", "descriptor"),
+        ("property", "item"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("next_url", "https://next.invalid/opaque"),
+        ("next_url", ""),
+        ("next_url", False),
+        ("next_url", 0),
+        ("incomplete_reason", "limit"),
+        ("next_cursor", "extra"),
+        ("has_more", True),
+        ("partial", True),
+        ("is_partial", True),
+        ("request_status", {"type": "complete", "incomplete_reason": "limit"}),
+        ("request_status", {"type": "incomplete"}),
+    ],
+)
+def test_terminal_conflict_rejects_whole_batch(
+    make_reader: MakeReader,
+    notion: FakeNotion,
+    name: str,
+    location: str,
+    field: str,
+    value: Any,
+    late: bool,
+) -> None:
+    endpoint = ENDPOINTS[name]
+    good = [ok(listing([endpoint.item(1)], next_cursor="c1"))] if late else []
+    last = endpoint.item(3)
+    batch = listing([endpoint.item(2), last])
+    descriptor = {"type": "relation", "relation": {}}
+    if name == "property":
+        batch.update(type="property_item", property_item=descriptor)
+    target = {"list": batch, "descriptor": descriptor, "item": last}[location]
+    target[field] = value
+    notion.add(endpoint.method, endpoint.path, *good, ok(batch))
+    yielded, err = drain(endpoint.read(make_reader(max_attempts=3)))
+    assert yielded == ([endpoint.item(1)] if late else [])
+    assert err is not None
+    expected = "incomplete" if value == {"type": "incomplete"} else "malformed"
+    assert err.kind == expected
+    assert len(notion.requests) == len(good) + 1
+
+
+@pytest.mark.parametrize("version", ["2025-09-03", "2026-12-01"])
+@pytest.mark.parametrize("name", ["query", "property"])
+@pytest.mark.parametrize("omit_cursor", [False, True])
+def test_terminal_controls(
+    make_reader: MakeReader,
+    notion: FakeNotion,
+    version: str,
+    name: str,
+    omit_cursor: bool,
+) -> None:
+    endpoint = ENDPOINTS[name]
+    cursor = "opaque%2F+="
+    first = listing([], next_cursor=cursor)
+    item = endpoint.item(1)
+    final = listing([item], next_url=None, incomplete_reason=None, partial=False)
+    if omit_cursor:
+        del final["next_cursor"]
+    if name == "property":
+        first["property_item"] = {
+            "type": "rollup",
+            "rollup": {"type": "incomplete", "incomplete": {}},
+            "next_url": "https://next.invalid/opaque",
+        }
+        final["property_item"] = {
+            "type": "rollup",
+            "rollup": {"type": "number", "number": 1},
+            "next_url": None,
+            "request_status": {"type": "complete"},
+        }
+    notion.add(endpoint.method, endpoint.path, ok(first), ok(final))
+    assert list(endpoint.read(make_reader(notion_version=version))) == [item]
+    assert len(notion.requests) == 2
+    assert all(r.headers["Notion-Version"] == version for r in notion.requests)
+    params = notion.body(1) if name == "query" else notion.requests[1].url.params
+    assert params["start_cursor"] == cursor
+
+
 def test_a_late_property_item_is_malformed(
     make_reader: MakeReader, notion: FakeNotion
 ) -> None:

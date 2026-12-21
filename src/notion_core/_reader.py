@@ -18,7 +18,7 @@ from typing import Any, cast
 import httpx
 from notion_client import Client
 
-from notion_core import _checks, _document, _failures, _responses
+from notion_core import _checks, _document, _failures, _projection, _responses
 from notion_core._errors import ReadError
 from notion_core.document import Document
 from notion_core.schema import Schema
@@ -110,6 +110,7 @@ class Reader:
         self._runtime = runtime
         self._closed = False
         self._last_request: float | None = None
+        self._on_rate_limit: Callable[[], None] | None = None
         # Redirects are never followed and, unless asked, proxy and
         # certificate settings in the environment are ignored: the token goes
         # to Notion only. Failures here are translated outside the handler,
@@ -276,12 +277,19 @@ class Reader:
         result = self._send(partial(self._sdk.views.retrieve, target))
         return _responses.view(result, self._token, target=target)
 
-    def get_page(self, page_id: str) -> dict[str, Any]:
-        """The page object, as Notion's JSON."""
+    def get_page(
+        self, page_id: str, *, filter_properties: Sequence[str] | None = None
+    ) -> dict[str, Any]:
+        """The raw page, optionally requiring specific property names or IDs."""
         self._ensure_open()
         page_id = _checks.object_id(page_id, "page_id", self._token)
-        response = self._send(partial(self._sdk.pages.retrieve, page_id))
-        return _responses.single(response, "page")
+        selected = _projection.selection(filter_properties, self._token)
+        params = {} if selected is None else {"filter_properties": selected}
+        response = self._send(partial(self._sdk.pages.retrieve, page_id, **params))
+        item = _responses.single(response, "page")
+        if selected is not None:
+            _projection.page(item, selected, self._token, target=page_id)
+        return item
 
     def get_file_upload(self, upload_id: str) -> dict[str, Any]:
         """Retrieve raw upload state, including failed and expired uploads."""
@@ -318,28 +326,36 @@ class Reader:
         *,
         filter: Mapping[str, Any] | None = None,
         sorts: Sequence[Mapping[str, Any]] | None = None,
+        filter_properties: Sequence[str] | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Yield every page a data source query matches, following cursors.
 
-        `filter` and `sorts` are copied when this is called and sent to Notion
-        with every page of the query. Data sources in the results are
+        `filter`, `sorts` and optional property names or IDs in `filter_properties`
+        are copied now and sent with each request. Data sources in the results are
         skipped; any other non-page result is `malformed`.
         """
         self._ensure_open()
         data_source_id = _checks.object_id(
             data_source_id, "data_source_id", self._token
         )
-        body = _checks.query_body(filter, sorts)
+        options = _checks.query_body(filter, sorts)
+        selected = _projection.selection(filter_properties, self._token)
+        if selected is not None:
+            # The SDK separates this query parameter from the JSON body.
+            options["filter_properties"] = selected
 
         def fetch(cursor: str | None) -> object:
             return self._sdk.data_sources.query(
-                data_source_id, **body, **_cursor(cursor)
+                data_source_id, **options, **_cursor(cursor)
             )
 
-        # Data source queries return pages, and can also return data sources
-        # (notion-client 3.1 `DataSourcesEndpoint.query`: "a list of Pages
-        # and/or Data Sources"). Those are skipped; any other type is malformed.
-        return self._items(self._batches(fetch, "page", skip="data_source"))
+        # Data sources may be interleaved with pages; skip them as usual.
+        batches = self._batches(fetch, "page", skip="data_source")
+        if selected is not None:
+            batches = _projection.checked(
+                batches, selected, self._token, data_source_id
+            )
+        return self._items(batches)
 
     def iter_block_children(
         self, block_id: str, *, page_size: int = 100
@@ -466,6 +482,13 @@ class Reader:
         except Exception as error:
             failed = error
         else:
+            # Signal bulk before read or write validation can reject the receipt.
+            if (
+                self._on_rate_limit is not None
+                and isinstance(result, dict)
+                and result.get("code") == "rate_limited"
+            ):
+                self._on_rate_limit()
             return result
         finally:
             self._last_request = self._runtime.monotonic()
