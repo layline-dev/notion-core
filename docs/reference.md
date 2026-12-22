@@ -318,7 +318,7 @@ baseline; never replay the POST on uncertainty or a failed readback.
 
 ## Targeted schema updates
 
-`Writer.update_schema(data_source_id, *, expected, additions, updates)` takes
+`Writer.update_schema(data_source_id, *, expected, additions, updates, related=None)` takes
 an active, complete `Schema` with a database parent and one title. Both
 mappings are required; one may be empty. Supply only the following changes:
 
@@ -328,6 +328,14 @@ mappings are required; one may be empty. Supply only the following changes:
   "dual_property": {"synced_property_name": "Other"}}}`. Reserve both names;
   do not send the reverse entry. Both new IDs, targets and reciprocal names
   and IDs are checked.
+- For new number and select properties, pass for example
+  `additions={"Quantity": {"number": {"format": "number"}}, "Priority":
+  {"select": {"options": [{"name": "Low"}, {"name": "High"}]}}}, updates={}`.
+  Only the literal `number` format is supported. Supply an ordered list of
+  1–1,000 name-only options. Names must be nonblank, trimmed, comma-free and
+  unique ignoring case and whitespace differences. Both responses must match
+  the format and option names in order, with unique, stable option IDs.
+  Editing existing select options is not supported.
 - Key updates by exact property ID, including percent escapes, not name.
   Avoid collisions with names, IDs and decoded aliases. For rich text send
   only a new `name`, `description` or both. No nulls, deletion, type changes
@@ -346,8 +354,37 @@ mappings are required; one may be empty. Supply only the following changes:
   removal, group definitions or default changes. The global option order can
   differ between responses, but each new name must keep its assigned ID.
 
-The complete `expected` snapshot and the PATCH body are each limited to
-500,000 bytes of encoded JSON. Invalid inputs fail locally.
+- Add a formula with `additions={"Score": {"formula": {"expression":
+  'prop("Units") * 2'}}}`. Supply only a nonblank expression string. Core
+  neither parses nor evaluates it. Both the receipt and readback must match
+  the exact expression, including whitespace.
+
+For a cross-source change only, pass a second complete reviewed `Schema`
+as `related`. The two data sources must be distinct but may share a database.
+Supply exactly one addition and `updates={}`. Bulk operations do not accept
+cross-source changes.
+
+- To create a reciprocal relation, use `additions={"Items": {"relation":
+  {"data_source_id": other_id, "type": "dual_property", "dual_property":
+  {"synced_property_name": "Group"}}}}`. Reserve `Items` on the primary
+  source and `Group` on the related source. Send neither a reverse entry
+  nor a generated ID. Both sides must point back to each other by name and
+  ID and target the reviewed sources and databases. Existing one-way
+  relations cannot be converted. No rows are written.
+- To sum across an existing relation, use `additions={"Total": {"rollup":
+  {"relation_property_id": rel_id, "rollup_property_id": number_id,
+  "function": "sum"}}}`. Use exact property IDs, including percent escapes:
+  the relation belongs to `expected`, the number to `related`. Returned
+  names, if present, must agree. To sum over the new reverse relation above,
+  review fresh snapshots, swap the source roles and use the generated ID
+  of `Group` as `rel_id` in a separate call.
+
+Each complete snapshot and the PATCH body are limited to 500,000 bytes of
+encoded JSON. Invalid inputs fail locally. `related` is never sent in the
+PATCH. When supplied, it adds a second GET before the PATCH and another
+following the primary readback. Both parents and all unrelated property
+definitions must be preserved. A failed related read after dispatch means
+`unknown`. The return value is still the primary `Schema`.
 
 In the writer session a GET checks the parent,
 active state and full property definitions against `expected`. Drift or a

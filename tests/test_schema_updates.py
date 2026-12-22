@@ -3,7 +3,7 @@
 import httpx
 import pytest
 
-from notion_core import _reader
+from notion_core import _reader, bulk
 from notion_core.schema import Schema
 from notion_core.writes import WriteError, open_writer
 from tests.fake_notion import (
@@ -110,6 +110,555 @@ def wire(notion, clock, monkeypatch):
     monkeypatch.setattr(_reader, "_runtime", lambda: runtime)
 
 
+EXPRESSION = ' prop("Units") * 2 '
+FORMULA = {"formula": {"expression": EXPRESSION}}
+
+
+@pytest.mark.parametrize("bad", [None, "receipt", "readback"])
+def test_formula(notion, bad):
+    def result(step):
+        raw = source()
+        raw["properties"]["Score"] = prop(
+            "Score", "calc", "formula", expression="0" if step == bad else EXPRESSION
+        )
+        return raw
+
+    notion.add("GET", PATH, ok(source()), ok(result("readback")))
+    notion.add("PATCH", PATH, ok(result("receipt")))
+    with open_writer(token=TOKEN) as w:
+        if bad:
+            with pytest.raises(WriteError) as exc:
+                add_typed(w, {"Score": FORMULA})
+            assert exc.value.outcome == "unknown"
+        else:
+            assert add_typed(w, {"Score": FORMULA}).raw == result("readback")
+    assert notion.body(1) == {"properties": {"Score": FORMULA}}
+
+
+@pytest.mark.parametrize(
+    "definition",
+    [
+        *[{"formula": {"expression": expr}} for expr in (None, 1, "", " \t")],
+        {"formula": {"expression": "1", "id": "extra"}},
+        FORMULA | {"description": "extra"},
+    ],
+)
+def test_formula_invalid(notion, definition):
+    with open_writer(token=TOKEN) as w, pytest.raises(WriteError) as exc:
+        add_typed(w, {"Score": definition})
+    assert exc.value.outcome == "not_sent" and not notion.requests
+
+
+NUMBER = {"number": {"format": "number"}}
+OPTIONS = [{"name": "Low"}, {"name": "High"}]
+SELECT = {"select": {"options": OPTIONS}}
+TYPED = {"Quantity": NUMBER, "Priority": SELECT}
+
+
+OTHER = "00000000-0000-4000-8000-0000000000c2"
+OTHER_PATH = f"/v1/data_sources/{OTHER}"
+CROSS = {
+    "relation": {
+        "data_source_id": OTHER,
+        "type": "dual_property",
+        "dual_property": {"synced_property_name": "Group"},
+    }
+}
+
+
+def sources(database=PAGE_ID, *, linked=False):
+    left, right = source(), source() | {"id": OTHER}
+    right["parent"]["database_id"] = database
+    left["properties"]["Units"] = prop("Units", "%3Au", "number", format="number")
+    if linked:
+        for origin, target, name, uid, reverse, rid in [
+            (left, right, "Items", "fwd", "Group", "%3Ar"),
+            (right, left, "Group", "%3Ar", "Items", "fwd"),
+        ]:
+            origin["properties"][name] = prop(
+                name,
+                uid,
+                "relation",
+                data_source_id=target["id"],
+                database_id=target["parent"]["database_id"],
+                type="dual_property",
+                dual_property={
+                    "synced_property_name": reverse,
+                    "synced_property_id": rid,
+                },
+            )
+    return left, right
+
+
+def cross(w, left, right, additions=None, updates=None):
+    return w.update_schema(
+        left["id"],
+        expected=Schema(left),
+        related=Schema(right) if right else None,
+        additions={"Items": CROSS} if additions is None else additions,
+        updates=updates or {},
+    )
+
+
+@pytest.mark.parametrize("database", [DATABASE_ID, PAGE_ID])
+def test_cross_wire(notion, database):
+    left, right = sources(database)
+    result, reverse = sources(database, linked=True)
+    notion.add("GET", PATH, ok(left), ok(result | {"request_id": "fresh"}))
+    notion.add("GET", OTHER_PATH, ok(right), ok(reverse))
+    notion.add("PATCH", PATH, ok(result))
+    with open_writer(token=TOKEN) as w:
+        assert cross(w, left, right).raw == result | {"request_id": "fresh"}
+    assert [(r.method, r.url.path) for r in notion.requests] == [
+        ("GET", PATH),
+        ("GET", OTHER_PATH),
+        ("PATCH", PATH),
+        ("GET", PATH),
+        ("GET", OTHER_PATH),
+    ]
+    assert notion.body(2) == {"properties": {"Items": CROSS}}
+
+
+@pytest.mark.parametrize(
+    "additions,updates",
+    [
+        ({"Items": CROSS, "More": TEXT}, {}),
+        ({"Items": CROSS}, {"%3An": {"description": "new"}}),
+        ({"Items": PAIR}, {}),
+        ({"Items": TEXT}, {}),
+        ({":U": CROSS}, {}),
+        ({"Items": {"relation": CROSS["relation"] | {"data_source_id": PAGE_ID}}}, {}),
+        (
+            {
+                "Items": {
+                    "relation": CROSS["relation"]
+                    | {
+                        "dual_property": {
+                            "synced_property_name": "Group",
+                            "synced_property_id": "given",
+                        }
+                    }
+                }
+            },
+            {},
+        ),
+    ],
+)
+def test_cross_invalid(notion, additions, updates):
+    with open_writer(token=TOKEN) as w, pytest.raises(WriteError) as exc:
+        cross(w, *sources(), additions, updates)
+    assert exc.value.outcome == "not_sent" and not notion.requests
+
+
+@pytest.mark.parametrize("problem", ["missing", "same", "alias", "parent"])
+def test_cross_snapshot_invalid(notion, problem):
+    left, right = sources()
+    if problem == "missing":
+        right = None
+    elif problem == "same":
+        right["id"] = DATA_SOURCE_ID.replace("-", "")
+    elif problem == "alias":
+        right["properties"]["Notes"]["id"] = "%47roup"
+    else:
+        right["parent"]["database_id"] = DATA_SOURCE_ID
+    with open_writer(token=TOKEN) as w, pytest.raises(WriteError) as exc:
+        cross(w, left, right)
+    assert exc.value.outcome == "not_sent" and not notion.requests
+
+
+@pytest.mark.parametrize("with_related", [False, True])
+def test_cross_no_conversion(notion, with_related):
+    left, right = sources()
+    left["properties"]["Items"] = prop(
+        "Items",
+        "fwd",
+        "relation",
+        type="single_property",
+        single_property={},
+        limit=1,
+        data_source_id=OTHER,
+        database_id=PAGE_ID,
+    )
+    with open_writer(token=TOKEN) as w, pytest.raises(WriteError) as exc:
+        cross(w, left, right if with_related else None, {}, {"fwd": CROSS})
+    assert exc.value.outcome == "not_sent" and not notion.requests
+
+
+@pytest.mark.parametrize(
+    "step", ["before", "receipt", "primary", "related", "lost", "timeout"]
+)
+def test_cross_failure(notion, step):
+    left, right = sources()
+    receipt, reverse = sources(linked=True)
+    primary, _ = sources(linked=True)
+    stale = sources()[1]
+    stale["properties"]["Notes"]["id"] = "changed"
+    if step == "receipt":
+        receipt["properties"]["Items"]["relation"]["database_id"] = DATABASE_ID
+    if step == "primary":
+        primary["properties"]["Items"]["relation"]["dual_property"][
+            "synced_property_id"
+        ] = "new"
+        reverse["properties"]["Group"]["id"] = "new"
+    if step == "related":
+        reverse["properties"]["Notes"]["description"] = "changed"
+    lost = httpx.ReadTimeout(PROVIDER_TEXT)
+    notion.add("GET", PATH, ok(left), ok(primary))
+    notion.add(
+        "GET",
+        OTHER_PATH,
+        ok(stale if step == "before" else right),
+        lost if step == "timeout" else ok(reverse),
+    )
+    notion.add("PATCH", PATH, lost if step == "lost" else ok(receipt))
+    with open_writer(token=TOKEN) as w, pytest.raises(WriteError) as exc:
+        cross(w, left, right)
+    assert exc.value.outcome == ("not_sent" if step == "before" else "unknown")
+    methods = [r.method for r in notion.requests]
+    assert methods.count("PATCH") == (0 if step == "before" else 1)
+    assert len(methods) <= 5
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        lambda r: r.update(data_source_id=OTHER),
+        lambda r: r.update(database_id=PAGE_ID),
+        lambda r: r["dual_property"].update(synced_property_id="bad"),
+        lambda r: r["dual_property"].update(synced_property_name="Wrong"),
+    ],
+)
+def test_cross_reverse_mismatch(notion, edit):
+    left, right = sources()
+    result, reverse = sources(linked=True)
+    edit(reverse["properties"]["Group"]["relation"])
+    notion.add("GET", PATH, ok(left), ok(result))
+    notion.add("GET", OTHER_PATH, ok(right), ok(reverse))
+    notion.add("PATCH", PATH, ok(result))
+    with open_writer(token=TOKEN) as w, pytest.raises(WriteError) as exc:
+        cross(w, left, right)
+    assert exc.value.outcome == "unknown" and len(notion.requests) == 5
+
+
+SUM = {
+    "relation_property_id": "%3Ar",
+    "rollup_property_id": "%3Au",
+    "function": "sum",
+}
+TOTAL = {"Total": {"rollup": SUM}}
+
+
+@pytest.mark.parametrize("additions", [{"Items": CROSS}, TOTAL])
+def test_bulk_no_cross_source(notion, additions):
+    item = bulk.UpdateSchema("schema", DATA_SOURCE_ID, Schema(source()), additions, {})
+    with open_writer(token=TOKEN, min_interval_seconds=0.5) as w:
+        with pytest.raises(WriteError) as exc:
+            bulk.prepare(w, [item])
+    assert exc.value.outcome == "not_sent" and not notion.requests
+
+
+def test_bulk_formula(notion):
+    raw = source()
+    raw["properties"]["Score"] = prop("Score", "calc", "formula", expression=EXPRESSION)
+    notion.add("GET", PATH, ok(source()), ok(raw))
+    notion.add("PATCH", PATH, ok(raw))
+    additions = {"Score": FORMULA}
+    item = bulk.UpdateSchema("schema", DATA_SOURCE_ID, Schema(source()), additions, {})
+    with open_writer(token=TOKEN, min_interval_seconds=0.5) as w:
+        report = bulk.prepare(w, [item]).run(checkpoint=lambda result: True)
+    assert report.results[0].outcome == "success"
+    assert notion.body(1) == {"properties": additions}
+
+
+def total_source(right, **changes):
+    total = prop("Total", "tot", "rollup", **(SUM | changes))
+    return right | {"properties": right["properties"] | {"Total": total}}
+
+
+@pytest.mark.parametrize("single", [False, True])
+def test_rollup_wire(notion, single):
+    left, right = sources(linked=True)
+    if single:
+        del left["properties"]["Items"]
+        rel = right["properties"]["Group"]["relation"]
+        del rel["dual_property"]
+        rel.update(type="single_property", single_property={}, limit=1)
+    result = total_source(
+        right, relation_property_name="Group", rollup_property_name="Units"
+    )
+    notion.add("GET", OTHER_PATH, ok(right), ok(result))
+    notion.add("GET", PATH, ok(left), ok(left))
+    notion.add("PATCH", OTHER_PATH, ok(total_source(right)))
+    with open_writer(token=TOKEN) as w:
+        assert cross(w, right, left, TOTAL).raw == result
+    assert [(r.method, r.url.path) for r in notion.requests] == [
+        ("GET", OTHER_PATH),
+        ("GET", PATH),
+        ("PATCH", OTHER_PATH),
+        ("GET", OTHER_PATH),
+        ("GET", PATH),
+    ]
+    assert notion.body(2) == {"properties": TOTAL}
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"relation_property_id": "Group"},
+        {"relation_property_id": ":r"},
+        {"relation_property_id": "fwd"},
+        {"relation_property_id": "%3An"},
+        {"rollup_property_id": "Units"},
+        {"rollup_property_id": ":u"},
+        {"rollup_property_id": "%3Ar"},
+        {"rollup_property_id": "%3An"},
+        {"function": "count"},
+        {"relation_property_name": "Group"},
+    ],
+)
+def test_rollup_invalid(notion, changes):
+    left, right = sources(linked=True)
+    with open_writer(token=TOKEN) as w, pytest.raises(WriteError) as exc:
+        cross(w, right, left, {"Total": {"rollup": SUM | changes}})
+    assert exc.value.outcome == "not_sent" and not notion.requests
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        lambda a, b: a.update(data_source_id=PAGE_ID),
+        lambda a, b: b.update(database_id=PAGE_ID),
+        lambda a, b: a["dual_property"].update(synced_property_id=":r"),
+        lambda a, b: b["dual_property"].update(synced_property_id="bad"),
+        lambda a, b: a["dual_property"].update(synced_property_name="Wrong"),
+    ],
+)
+def test_rollup_bad_pair(notion, edit):
+    left, right = sources(linked=True)
+    edit(
+        left["properties"]["Items"]["relation"],
+        right["properties"]["Group"]["relation"],
+    )
+    with open_writer(token=TOKEN) as w, pytest.raises(WriteError) as exc:
+        cross(w, right, left, TOTAL)
+    assert exc.value.outcome == "not_sent" and not notion.requests
+
+
+def competing_claim(side, match):
+    origin = sources(linked=True)[side]
+    link = origin["properties"]["Items" if side == 0 else "Group"]
+    pair = link["relation"]["dual_property"]
+    if match == "name":
+        pair["synced_property_id"] = "unrelated"
+    elif match != "both":
+        pair["synced_property_name"] = "Unrelated"
+        if match == "alias":
+            pair["synced_property_id"] = ":r" if side == 0 else "%66wd"
+    return link | {"name": "Competing", "id": "extra"}
+
+
+@pytest.mark.parametrize("side", [0, 1])
+@pytest.mark.parametrize("match", ["both", "name", "id", "alias"])
+def test_rollup_competing_claim(notion, side, match):
+    left, right = sources(linked=True)
+    (left, right)[side]["properties"]["Competing"] = competing_claim(side, match)
+    result = total_source(right)
+    notion.add("GET", OTHER_PATH, ok(right), ok(result))
+    notion.add("GET", PATH, ok(left), ok(left))
+    notion.add("PATCH", OTHER_PATH, ok(result))
+    with open_writer(token=TOKEN) as w, pytest.raises(WriteError) as exc:
+        cross(w, right, left, TOTAL)
+    assert exc.value.outcome == "not_sent" and not notion.requests
+
+
+@pytest.mark.parametrize("side", [0, 1])
+@pytest.mark.parametrize("match", ["name", "id", "alias"])
+def test_cross_competing_claim(notion, side, match):
+    before = sources()
+    after = sources(linked=True)
+    claim = competing_claim(side, match)
+    for snapshots in (before, after):
+        snapshots[side]["properties"]["Competing"] = claim
+    notion.add("GET", PATH, ok(before[0]), ok(after[0]))
+    notion.add("GET", OTHER_PATH, ok(before[1]), ok(after[1]))
+    notion.add("PATCH", PATH, ok(after[0]))
+    with open_writer(token=TOKEN) as w, pytest.raises(WriteError) as exc:
+        cross(w, *before)
+    if match == "name":
+        assert exc.value.outcome == "not_sent" and not notion.requests
+    else:
+        assert exc.value.outcome == "unknown"
+        assert [r.method for r in notion.requests].count("PATCH") == 1
+        assert notion.body(2) == {"properties": {"Items": CROSS}}
+
+
+def test_rollup_single_with_claimed_reverse(notion):
+    left, right = sources(linked=True)
+    link = right["properties"]["Group"]["relation"]
+    del link["dual_property"]
+    link.update(type="single_property", single_property={}, limit=1)
+    with open_writer(token=TOKEN) as w, pytest.raises(WriteError) as exc:
+        cross(w, right, left, TOTAL)
+    assert exc.value.outcome == "not_sent" and not notion.requests
+
+
+@pytest.mark.parametrize("receipt", [False, True])
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"function": "average"},
+        {"relation_property_id": ":r"},
+        {"rollup_property_id": ":u"},
+        {"relation_property_name": "Items"},
+        {"rollup_property_name": "Notes"},
+    ],
+)
+def test_rollup_bad_binding(notion, receipt, changes):
+    left, right = sources(linked=True)
+    good, bad = total_source(right), total_source(right, **changes)
+    notion.add("GET", OTHER_PATH, ok(right), ok(good if receipt else bad))
+    notion.add("GET", PATH, ok(left), ok(left))
+    notion.add("PATCH", OTHER_PATH, ok(bad if receipt else good))
+    with open_writer(token=TOKEN) as w, pytest.raises(WriteError) as exc:
+        cross(w, right, left, TOTAL)
+    assert exc.value.outcome == "unknown"
+    assert [r.method for r in notion.requests].count("PATCH") == 1
+
+
+@pytest.mark.parametrize("before", [True, False])
+def test_rollup_related_drift(notion, before):
+    left, right = sources(linked=True)
+    drift, _ = sources(linked=True)
+    drift["properties"]["Units"]["number"]["format"] = "percent"
+    notion.add("GET", OTHER_PATH, ok(right), ok(total_source(right)))
+    notion.add("GET", PATH, ok(drift if before else left), ok(drift))
+    notion.add("PATCH", OTHER_PATH, ok(total_source(right)))
+    with open_writer(token=TOKEN) as w, pytest.raises(WriteError) as exc:
+        cross(w, right, left, TOTAL)
+    assert exc.value.outcome == ("not_sent" if before else "unknown")
+    assert len(notion.requests) == (2 if before else 5)
+
+
+def typed_source(options=OPTIONS):
+    raw = source()
+    raw["properties"]["Quantity"] = prop("Quantity", "qty", "number", format="number")
+    raw["properties"]["Priority"] = prop(
+        "Priority",
+        "pri",
+        "select",
+        options=[
+            dict(item, id=f"opt{i}", color="default") for i, item in enumerate(options)
+        ],
+    )
+    return raw
+
+
+def add_typed(w, additions=TYPED):
+    return w.update_schema(
+        DATA_SOURCE_ID, expected=Schema(source()), additions=additions, updates={}
+    )
+
+
+@pytest.mark.parametrize("count", [2, 1000])
+def test_typed_wire(notion, count):
+    options = OPTIONS if count == 2 else [{"name": str(i)} for i in range(count)]
+    additions = {"Quantity": NUMBER, "Priority": {"select": {"options": options}}}
+    result = typed_source(options) | {"request_id": "readback"}
+    notion.add("GET", PATH, ok(source()), ok(result))
+    notion.add("PATCH", PATH, ok(typed_source(options)))
+    with open_writer(token=TOKEN) as w:
+        assert add_typed(w, additions).raw == result
+    assert [r.method for r in notion.requests] == ["GET", "PATCH", "GET"]
+    assert notion.body(1) == {"properties": additions}
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        [],
+        None,
+        tuple(OPTIONS),
+        ["Low"],
+        [{"name": str(i)} for i in range(1001)],
+        [{"name": "Low", "id": "given"}],
+        [{"name": "Low", "color": "red"}],
+        *[[{"name": name}] for name in (None, "", " Low", "Low ", "A,B", "x" * 2001)],
+        *[[{"name": "Low"}, {"name": name}] for name in ("Low", "LOW", " low ")],
+        [{"name": "Very low"}, {"name": "Very  low"}],
+    ],
+)
+def test_invalid_select_options(notion, options):
+    with open_writer(token=TOKEN) as w, pytest.raises(WriteError) as exc:
+        add_typed(w, {"Priority": {"select": {"options": options}}})
+    assert exc.value.outcome == "not_sent" and not notion.requests
+
+
+def test_existing_select_not_editable(notion):
+    with open_writer(token=TOKEN) as w, pytest.raises(WriteError) as exc:
+        w.update_schema(
+            DATA_SOURCE_ID,
+            expected=Schema(typed_source()),
+            additions={},
+            updates={"pri": SELECT},
+        )
+    assert exc.value.outcome == "not_sent" and not notion.requests
+
+
+def test_typed_preflight_drift(notion):
+    drift = source()
+    drift["properties"]["Notes"]["id"] = "changed"
+    notion.add("GET", PATH, ok(drift))
+    with open_writer(token=TOKEN) as w, pytest.raises(WriteError) as exc:
+        add_typed(w)
+    assert exc.value.outcome == "not_sent"
+    assert [r.method for r in notion.requests] == ["GET"]
+
+
+@pytest.mark.parametrize("step", ["receipt", "readback"])
+@pytest.mark.parametrize(
+    "edit",
+    [
+        lambda p, opts: p["Quantity"]["number"].update(format="percent"),
+        lambda p, opts: p["Quantity"]["number"].clear(),
+        lambda p, opts: p.update(Priority=prop("Priority", "pri", "rich_text")),
+        lambda p, opts: p["Notes"].update(description="changed"),
+        lambda p, opts: p["Priority"].update(id="qty"),
+        lambda p, opts: opts.reverse(),
+        lambda p, opts: opts.pop(),
+        lambda p, opts: opts.append({"name": "Extra", "id": "extra"}),
+        lambda p, opts: opts[0].update(name="low"),
+        lambda p, opts: opts[0].pop("id"),
+        lambda p, opts: opts[0].update(id="opt1"),
+        lambda p, opts: opts[0].update(id="%6Fpt1"),
+        lambda p, opts: opts[0].update(id="bad id"),
+    ],
+)
+def test_typed_mismatch(notion, step, edit):
+    receipt, readback = typed_source(), typed_source()
+    props = (receipt if step == "receipt" else readback)["properties"]
+    edit(props, props["Priority"]["select"]["options"])
+    notion.add("GET", PATH, ok(source()), ok(readback))
+    notion.add("PATCH", PATH, ok(receipt))
+    with open_writer(token=TOKEN) as w, pytest.raises(WriteError) as exc:
+        add_typed(w)
+    assert exc.value.outcome == "unknown"
+    assert [r.method for r in notion.requests] == ["GET", "PATCH", "GET"][
+        : 2 if step == "receipt" else 3
+    ]
+
+
+def test_typed_swapped_option_ids(notion):
+    readback = typed_source()
+    first, second = readback["properties"]["Priority"]["select"]["options"]
+    first["id"], second["id"] = second["id"], first["id"]
+    notion.add("GET", PATH, ok(source()), ok(readback))
+    notion.add("PATCH", PATH, ok(typed_source()))
+    with open_writer(token=TOKEN) as w, pytest.raises(WriteError) as exc:
+        add_typed(w)
+    assert exc.value.outcome == "unknown"
+    assert [r.method for r in notion.requests] == ["GET", "PATCH", "GET"]
+
+
 def change(w, before=None):
     return w.update_schema(
         DATA_SOURCE_ID,
@@ -159,6 +708,12 @@ def test_wire(notion, version):
         ({}, status(NEW | {"group": None})),
         ({"x": None}, {}),
         ({"x": {"number": {}}}, {}),
+        ({"x": {"number": {"format": "percent"}}}, {}),
+        ({"x": NUMBER | {"id": "given"}}, {}),
+        ({"x": SELECT | {"description": "extra"}}, {}),
+        ({"x": {"select": {"options": OPTIONS, "extra": True}}}, {}),
+        ({":n": NUMBER}, {}),
+        ({"x": SELECT, "X": NUMBER}, {}),
         ({"x": TEXT}, {"%3An": {"name": "x"}}),
         ({}, {"Notes": {"name": "X"}}),
         ({}, {":n": {"description": "x"}}),

@@ -6,6 +6,15 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `Writer.update_schema()` can add plain number and ordered select properties,
+  verifying the format, option names and assigned IDs on readback.
+- `Writer.update_schema()` can add formulas with exact expression checks.
+  With a second reviewed `Schema` passed as `related`, it can add a new
+  reciprocal relation or a sum rollup across data sources, checking both
+  sources before and after the single PATCH.
+
 ## [0.3.0] - 2026-12-20
 
 ### Added

@@ -320,6 +320,7 @@ class Writer:
         expected: _Schema,
         additions: Mapping[str, Any],
         updates: Mapping[str, Any],
+        related: _Schema | None = None,
     ) -> _Schema:
         """Check a snapshot, PATCH once, and return a verified fresh snapshot."""
         self._ensure_open()
@@ -327,9 +328,11 @@ class Writer:
         try:
             target = _checks.object_id(data_source_id, "data_source_id", session._token)
             plan = _schema_updates.Plan(
-                target, expected, additions, updates, session._token
+                target, expected, additions, updates, session._token, related
             )
             plan.check(self._schema_read(target, final=False), before=True)
+            if plan.related is not None:
+                plan.related.check(self._schema_read(plan.related.target, final=False))
         except ReadError as exc:
             failure = WriteError(exc.kind, "not_sent")
         except Exception:
@@ -341,7 +344,14 @@ class Writer:
                 if self._schema_guard is not None:
                     self._schema_guard(raw, False)
                 confirmed = plan.check(_Schema(raw))
-                return plan.readback(confirmed, self._schema_read(target, final=True))
+                primary = plan.readback(
+                    confirmed, self._schema_read(target, final=True)
+                )
+                if plan.related is not None:
+                    plan.related.check(
+                        self._schema_read(plan.related.target, final=True), primary
+                    )
+                return primary
 
             return _Schema(
                 self._write(
