@@ -122,7 +122,7 @@ def test_bad_template_receipt(notion, changes):
         (
             Writer.update_schema,
             ["data_source_id"],
-            ["expected", "additions", "updates"],
+            ["expected", "additions", "updates", "related"],
         ),
     ],
 )
@@ -130,7 +130,8 @@ def test_provisioning_signatures(method, positional, keywords):
     params = inspect.signature(method).parameters
     assert list(params) == ["self", *positional, *keywords]
     for name, param in params.items():
-        default = None if name == "after_block_id" else inspect.Parameter.empty
+        optional = name in {"after_block_id", "related"}
+        default = None if optional else inspect.Parameter.empty
         assert param.default is default
         assert param.kind is (
             inspect.Parameter.KEYWORD_ONLY

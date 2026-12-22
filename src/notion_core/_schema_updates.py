@@ -258,6 +258,189 @@ def _verify_status(before: _Data, actual: _Data, sent: _Data) -> None:
         )
 
 
+def _validate_select(
+    definition: _Data, additions: Mapping[str, Any], name: str
+) -> None:
+    config = _fields(definition, {"select"})["select"]
+    options = _fields(config, {"options"})["options"]
+    # The JSON snapshot also serializes tuples as arrays.
+    if (
+        not isinstance(additions[name]["select"]["options"], list)
+        or not isinstance(options, list)
+        or not 1 <= len(options) <= 1000
+    ):
+        raise ValueError("Select options must be a list of 1 to 1000 entries")
+    names: set[str] = set()
+    for option in options:
+        label = _label(_fields(option, {"name"})["name"])
+        key = " ".join(label.split()).casefold()
+        if "," in label or key in names:
+            raise ValueError("Select names must be distinct and contain no commas")
+        names.add(key)
+
+
+def _verify_addition(prop: _Data, definition: _Data, token: str) -> None:
+    kind = prop["type"]
+    if kind not in definition or prop.get("description") != definition.get(
+        "description"
+    ):
+        raise ValueError("Added property type or description differs")
+    if kind == "number":
+        _same(prop[kind]["format"], definition[kind]["format"])
+    elif kind == "formula":
+        _same(prop[kind]["expression"], definition[kind]["expression"])
+    elif kind == "select":
+        ids: set[str] = set()
+        for item, requested in zip(
+            prop[kind]["options"], definition[kind]["options"], strict=True
+        ):
+            _reserve(ids, _checks.property_id(item["id"], token))
+            if item["name"] != requested["name"]:
+                raise ValueError("Select option names or order differ")
+    elif kind != "rich_text":
+        raise ValueError("Unexpected added property type")
+
+
+def _unchanged(original: _Data, props: _Data, *added: str) -> None:
+    if props.keys() != original.keys() | set(added):
+        raise ValueError("Unexpected property set in schema snapshot")
+    for name, prop in original.items():
+        _same(_comparison_property(prop), _comparison_property(props[name]))
+
+
+def _target(prop: _Data, dest: _Data) -> _Data:
+    rel: _Data = prop["relation"]
+    if (
+        prop["type"] != "relation"
+        or UUID(rel["data_source_id"]) != UUID(dest["id"])
+        or UUID(rel["database_id"]) != UUID(dest["parent"]["database_id"])
+    ):
+        raise ValueError("Relation target source or database differs")
+    return rel
+
+
+def _dual(prop: _Data, dest: _Data, name: str) -> str:
+    pair = _target(prop, dest)["dual_property"]
+    if pair["synced_property_name"] != name:
+        raise ValueError("Reciprocal property name differs")
+    return _checks.property_id(pair["synced_property_id"], None)
+
+
+def _reverse_name(definition: _Data, target: str, token: str) -> str:
+    rel = _fields(definition, {"relation"})["relation"]
+    _fields(rel, {"type", "data_source_id", "dual_property"})
+    dest = _checks.object_id(rel["data_source_id"], "data_source_id", token)
+    if UUID(dest) != UUID(target) or rel["type"] != "dual_property":
+        raise ValueError("Expected a dual relation to the reviewed source")
+    dual = _fields(rel["dual_property"], {"synced_property_name"})
+    return _label(dual["synced_property_name"])
+
+
+def _check_claims(
+    source: _Data,
+    dest: _Data,
+    name: str,
+    uid: str | None = None,
+    *,
+    owner: str | None = None,
+) -> None:
+    names = _aliases(name)
+    ids = _aliases(uid) if uid is not None else set()
+    for key, prop in source["properties"].items():
+        if key == owner or prop["type"] != "relation":
+            continue
+        rel = prop["relation"]
+        if rel["type"] != "dual_property" or UUID(rel["data_source_id"]) != UUID(
+            dest["id"]
+        ):
+            continue
+        pair = rel["dual_property"]
+        if names & _aliases(pair["synced_property_name"]) or (
+            ids and ids & _aliases(pair["synced_property_id"])
+        ):
+            raise ValueError("Another relation claims the reciprocal name or ID")
+
+
+def _check_pair(primary: _Data, related: _Data, link: _Data) -> None:
+    rel = _target(link, related)
+    if rel["type"] == "single_property":
+        _check_claims(related, primary, link["name"], link["id"])
+        return
+    name = rel["dual_property"]["synced_property_name"]
+    reverse = related["properties"][name]
+    if (
+        _dual(link, related, name) != reverse["id"]
+        or _dual(reverse, primary, link["name"]) != link["id"]
+    ):
+        raise ValueError("Reciprocal property IDs do not match")
+    _check_claims(related, primary, link["name"], link["id"], owner=name)
+    _check_claims(primary, related, name, reverse["id"], owner=link["name"])
+
+
+def _sum_binding(primary: _Data, related: _Data, definition: _Data) -> _Data:
+    config: _Data = _fields(definition, {"rollup"})["rollup"]
+    _fields(config, {"relation_property_id", "rollup_property_id", "function"})
+    link = Schema(primary).by_id(config["relation_property_id"])
+    number = Schema(related).by_id(config["rollup_property_id"])
+    if config["function"] != "sum" or number.type != "number":
+        raise ValueError("Rollup must sum a number property")
+    _check_pair(primary, related, link.raw)
+    return config | {
+        "relation_property_name": link.name,
+        "rollup_property_name": number.name,
+    }
+
+
+class _Related:
+    def __init__(self, primary: _Data, related: Schema, adds: _Data, token: str):
+        if not isinstance(related, Schema):
+            raise ValueError("Related snapshot must be a Schema")
+        self.token = token
+        self.before = _provisioning._snapshot(related.raw, token)
+        self.target = Schema(self.before).source_id
+        props = _properties(self.before, self.target, token)
+        ids = {UUID(primary["id"]), UUID(self.target)}
+        if len(ids) != 2 or any(
+            UUID(raw["parent"]["database_id"]) in ids for raw in (primary, self.before)
+        ):
+            raise ValueError("Source IDs must differ from each other and parent IDs")
+        ((self.name, definition),) = adds.items()
+        self.reverse: str | None = None
+        if "rollup" in definition:
+            self.binding = _sum_binding(primary, self.before, definition)
+        else:
+            self.reverse = _reverse_name(definition, self.target, token)
+            seen: set[str] = set()
+            for name, prop in props.items():
+                _reserve(seen, name, prop["id"])
+            _reserve(seen, self.reverse)
+            _check_claims(primary, self.before, self.reverse)
+            _check_claims(self.before, primary, self.name)
+
+    def verify(self, prop: _Data) -> str | None:
+        if self.reverse is not None:
+            return _dual(prop, self.before, self.reverse)
+        if prop["type"] != "rollup":
+            raise ValueError("Expected a rollup property in the response")
+        actual = prop["rollup"]
+        for key, value in self.binding.items():
+            if key.endswith("_name") and key not in actual:
+                continue
+            _same(actual[key], value)
+        return None
+
+    def check(self, schema: Schema, result: _Data | None = None) -> None:
+        raw = schema.raw
+        props = _properties(raw, self.target, self.token)
+        _same(self.before["parent"], raw["parent"])
+        original = self.before["properties"]
+        if result is None or self.reverse is None:
+            _unchanged(original, props)
+            return
+        _unchanged(original, props, self.reverse)
+        _check_pair(result, raw, result["properties"][self.name])
+
+
 class Plan:
     """Detached request plus the expectations used on both response paths."""
 
@@ -268,6 +451,7 @@ class Plan:
         additions: Mapping[str, Any],
         updates: Mapping[str, Any],
         token: str,
+        related: Schema | None = None,
     ) -> None:
         if not isinstance(expected, Schema):
             raise ValueError
@@ -283,22 +467,14 @@ class Plan:
         for uid, prop in by_id.items():
             _reserve(seen, prop["name"], uid)
         self.links: dict[str, str] = {}
-        for name, definition in self.additions.items():
-            _reserve(seen, _label(name))
-            if "rich_text" in definition:
-                _fields(definition, {"rich_text", "description"})
-                if definition["rich_text"] != {}:
-                    raise ValueError
-            else:
-                rel = _fields(definition, {"relation"})["relation"]
-                _fields(rel, {"type", "data_source_id", "dual_property"})
-                dest = _checks.object_id(rel["data_source_id"], "data_source_id", token)
-                if UUID(dest) != UUID(target) or rel["type"] != "dual_property":
-                    raise ValueError
-                dual = _fields(rel["dual_property"], {"synced_property_name"})
-                other = _label(dual["synced_property_name"])
-                _reserve(seen, other)
-                self.links[name], self.links[other] = other, name
+        self.related: _Related | None = None
+        if related is None:
+            self._validate_additions(additions, seen)
+        else:
+            if self.updates:
+                raise ValueError("Cross-source additions cannot include updates")
+            self.related = _Related(self.before, related, self.additions, token)
+            _reserve(seen, _label(self.related.name))
         for uid, patch in self.updates.items():
             kind = by_id[uid]["type"]
             if kind == "rich_text":
@@ -314,19 +490,48 @@ class Plan:
             raise ValueError
         _write_payloads.check_size({"properties": self.properties})
 
+    def _validate_additions(self, additions: Mapping[str, Any], seen: set[str]) -> None:
+        target, token = self.target, self.token
+        for name, definition in self.additions.items():
+            _reserve(seen, _label(name))
+            if "number" in definition:
+                _same(definition, {"number": {"format": "number"}})
+            elif "formula" in definition:
+                config = _fields(definition, {"formula"})["formula"]
+                expression = _fields(config, {"expression"})["expression"]
+                if not _write_payloads._string(expression).strip():
+                    raise ValueError("Formula expression must not be blank")
+            elif "select" in definition:
+                _validate_select(definition, additions, name)
+            elif "rich_text" in definition:
+                _fields(definition, {"rich_text", "description"})
+                if definition["rich_text"] != {}:
+                    raise ValueError
+            else:
+                other = _reverse_name(definition, target, token)
+                _reserve(seen, other)
+                self.links[name], self.links[other] = other, name
+
     def readback(self, confirmed: _Data, schema: Schema) -> _Data:
         raw = self.check(schema)
+        if self.related is not None:
+            name = self.related.name
+            _same(
+                self.related.verify(confirmed["properties"][name]),
+                self.related.verify(raw["properties"][name]),
+            )
         # Provider metadata can appear on newly created entries. Bind the
         # assigned identities across both responses independently of it.
         for name, prop in raw["properties"].items():
             receipt = confirmed["properties"][name]
             if prop["id"] != receipt["id"]:
                 raise ValueError
-            if prop["type"] == "status":
+            kind = prop["type"]
+            if kind in ("status", "select"):
                 assigned = {
-                    item["name"]: item["id"] for item in receipt["status"]["options"]
+                    item["name"]: item["id"] for item in receipt[kind]["options"]
                 }
-                for item in prop["status"]["options"]:
+                for item in prop[kind]["options"]:
                     if assigned[item["name"]] != item["id"]:
                         raise ValueError
         return raw
@@ -339,10 +544,11 @@ class Plan:
         _same(self.before["parent"], raw["parent"])
         original = self.before["properties"]
         if before:
-            if original.keys() != props.keys():
-                raise ValueError
-            for name, prop in original.items():
-                _same(_comparison_property(prop), _comparison_property(props[name]))
+            _unchanged(original, props)
+            return raw
+        if self.related is not None:
+            _unchanged(original, props, self.related.name)
+            self.related.verify(props[self.related.name])
             return raw
         names = self.additions.keys() | self.links.keys()
         for name, prop in original.items():
@@ -360,9 +566,5 @@ class Plan:
             raise ValueError
         for name, definition in self.additions.items():
             if name not in self.links:
-                prop = props[name]
-                if prop["type"] != "rich_text" or prop.get(
-                    "description"
-                ) != definition.get("description"):
-                    raise ValueError
+                _verify_addition(props[name], definition, self.token)
         return raw

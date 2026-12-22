@@ -194,6 +194,22 @@ def database(w, initial=INITIAL, title="Items"):
     )
 
 
+def test_typed_database_properties(writer, notion):
+    initial = {
+        "properties": {
+            "Name": {"title": {}},
+            "Quantity": {"number": {"format": "number"}},
+            "Priority": {"select": {"options": [{"name": "Low"}, {"name": "High"}]}},
+            "Rate": {"number": {"format": "percent"}},
+            "Category": {"select": {"options": [{"name": "A", "color": "blue"}]}},
+        }
+    }
+    notion.add("POST", "/v1/databases", ok(DATABASE))
+    assert database(writer, initial) == DATABASE
+    assert len(notion.requests) == 1
+    assert notion.body(0)["initial_data_source"] == initial
+
+
 def view(w, raw=BOARD, source=SOURCE):
     return w.create_view(database_id=DB, data_source_id=source, raw_view=raw)
 
