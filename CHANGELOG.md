@@ -15,6 +15,21 @@ All notable changes to this project are recorded here. The format follows
   reciprocal relation or a sum rollup across data sources, checking both
   sources before and after the single PATCH.
 
+### Fixed
+
+- `Writer.append_children()` with `after` no longer rejects a receipt that
+  also lists neighboring siblings when one simple paragraph (a single text
+  span, no nested children) was sent. It returns only the one result that
+  matches the sent content under the requested parent, directly after the
+  anchor when the anchor is listed. Ambiguous, contradictory, partial or
+  malformed receipts are still `malformed` with outcome `unknown`, including
+  partial flags in any `request_status`, inline children on any paragraph,
+  and a neighboring paragraph whose rich text or known mention fails the
+  documented structural checks. Matching content does not prove the
+  returned ID is new, and the adjacency check is conservative: compare or
+  read the parent's children to confirm identity and order. Other appends
+  still require one result per sent block.
+
 ## [0.3.0] - 2026-12-20
 
 ### Added
