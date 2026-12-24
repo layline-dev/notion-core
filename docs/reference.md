@@ -439,6 +439,41 @@ or automatic splitting.
   nested children, an explicit `has_children: false` on their top-level block
   contradicts the request and is rejected as `malformed`/`unknown`. Neither
   `true` nor an omitted flag proves the nested content was persisted.
+  A positioned append may be answered with more results than were sent,
+  including neighboring siblings, in no documented order. This is accepted
+  only when `after` is given and the request is one paragraph with exactly
+  one span of type `text` and no nested children. Neither the receipt nor
+  any result, nor the `request_status` of either, may carry `partial`,
+  `is_partial`, `incomplete` or `is_incomplete` other than `false`, nor
+  unfinished pagination (`has_more`, `next_cursor`, `next_url`,
+  `incomplete_reason`). Every result must be a well-formed block under the
+  requested parent with a unique ID. Every paragraph among them, whether
+  match, anchor or neighbor, must hold structurally valid rich text and no
+  inline `children` (an empty list is allowed; `has_children: true` alone
+  is allowed on the anchor or a neighbor). The structural checks are
+  limited to: span type and payload object, boolean styles, known colors,
+  string `plain_text` and `href`, text content and link, equation
+  expression, and for mentions an ID (and a matching `object`, if present)
+  for `page`, `user`, `database` and `data_source`; a valid ISO date or
+  timestamp `start`, an `end` of the same kind or null, and a string or
+  null `time_zone` for `date`; a non-blank `url` for `link_preview` and
+  `href` for `link_mention`; and a known `template_mention` subtype with a
+  string value. Other mention subtypes need only an object payload. This
+  is not general validation of all Notion sibling data. Exactly one result
+  other than the anchor must match the sent content, link, styles and
+  paragraph color; type or `plain_text` alone never matches. A text span's
+  `plain_text` and `href` must agree with it. The match must not report
+  children or trash, and if the anchor is listed the match must directly
+  follow it. The envelope is then
+  returned with `results` holding only that block. No match, several
+  matches or any invalid result is `malformed`/`unknown`. No extra read or
+  retry is made. Matching content is not proof that the returned ID is the
+  newly created block: identity-sensitive callers must compare the parent's
+  children before and after the append. This adjacency check is likewise
+  conservative, not proof of placement: whether or not the anchor is
+  listed, read the parent's children to confirm the persisted order. Other
+  requests, and positioned receipts with one result per sent block, are
+  checked as before.
 - `Writer.update_block(block_id, *, raw_block)` sends one PATCH with just
   one supported text block key, e.g. `{"to_do": {"checked": false}}`.
   Supply only changed fields (`rich_text`, `color`, or to-do `checked`).
