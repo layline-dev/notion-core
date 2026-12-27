@@ -148,12 +148,19 @@ def test_raw_property_nested_key_conversion(notion):
 
 
 def test_public_surface() -> None:
-    assert sorted(writes.__all__) == ["WriteError", "Writer", "open_writer"]
+    assert sorted(writes.__all__) == [
+        "Session",
+        "WriteError",
+        "Writer",
+        "open_session",
+        "open_writer",
+    ]
     assert not any(hasattr(notion_core, name) for name in writes.__all__)
     assert not hasattr(notion_core.Reader, "create_page")
     assert not hasattr(notion_core.Reader, "update_page_properties")
     assert {n for n in dir(Writer) if not n.startswith("_")} == {
         "close",
+        "counters",
         "append_children",
         "update_block",
         "set_page_in_trash",
@@ -171,12 +178,19 @@ def test_public_surface() -> None:
     assert list(update) == ["self", "page_id", "raw_properties"]
     assert update["raw_properties"].kind == inspect.Parameter.KEYWORD_ONLY
     for factory in (open_writer, Writer):
-        assert set(inspect.signature(factory).parameters) == {
+        params = inspect.signature(factory).parameters
+        assert list(params) == [
             "token",
             "notion_version",
             "timeout_seconds",
             "min_interval_seconds",
-        }
+            "on_request",
+            "request_budget",
+            "shared_pacer",
+        ]
+        assert all(p.kind is inspect.Parameter.KEYWORD_ONLY for p in params.values())
+        for name in ("on_request", "request_budget", "shared_pacer"):
+            assert params[name].default is None
     params = inspect.signature(Writer.create_page).parameters
     assert list(params) == [
         "self",

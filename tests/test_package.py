@@ -10,6 +10,8 @@ def test_public_names() -> None:
         "Document",
         "ReadError",
         "Reader",
+        "RequestCounters",
+        "RequestEvent",
         "Schema",
         "__version__",
         "open_reader",
@@ -20,6 +22,7 @@ def test_public_names() -> None:
 
 def test_reader_contract() -> None:
     assert {n for n in dir(notion_core.Reader) if not n.startswith("_")} == {
+        "counters",
         "get_database",
         "get_data_source",
         "get_schema",

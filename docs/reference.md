@@ -19,6 +19,9 @@ wording) may change in a minor release.
 - `max_attempts`: an integer of at least 1.
 - `min_interval_seconds`: from 0 to 86 400.
 - `trust_env`: `True` or `False`.
+- `on_request`: a callable or `None`.
+- `request_budget`: an integer of at least 1, or `None`.
+- `shared_pacer`: a `notion_core.pacing.SharedPacer`, or `None`.
 
 IDs are checked when a method is called, before anything is sent:
 
@@ -198,7 +201,189 @@ the others.
 
 `min_interval_seconds` is the least time between the end of one request and
 the start of the next on the same reader. It covers all methods, retries
-and the pages of an iteration. Readers do not share pacing.
+and the pages of an iteration. Separate sessions do not share pacing unless
+they are the reader and writer of one `open_session()`, or use a
+[shared pacer](#shared-pacing).
+
+### Combining the controls
+
+None of the following changes a default: reads still make one attempt and
+do not wait between requests, and a write is always one attempt. Before
+each attempt, in this order:
+
+1. The budget is checked. If it is used up, nothing is sent and nothing is
+   waited for.
+2. The session waits out `min_interval_seconds` since its own last request.
+3. A shared pacer waits for this session's turn among all sessions using
+   the same directory and alias, and for any recorded cooldown.
+
+After a failed read, the retry rules above decide whether to try again;
+the wait before a retry comes from `Retry-After` or backoff, and the steps
+above then run again. A retry the budget would not allow is not made: the
+last failure is raised unchanged, with the note
+`Not retried: the request budget is used up.`, after no further wait.
+
+A typical setup for several processes sharing one integration's rate limit
+(Notion documents an average of three requests per second):
+
+```python
+pacer = SharedPacer(directory, alias="main", interval_seconds=0.35)
+reader = open_reader(
+    token=token, max_attempts=3, request_budget=500, shared_pacer=pacer
+)
+```
+
+## Request events, counters and budget
+
+`on_request`, given to `open_reader()`, `open_writer()` or `open_session()`,
+is called with one `RequestEvent` after every HTTP attempt has ended,
+successful or not, before the result is checked or returned. Retries are
+separate attempts. A `RequestEvent` is a frozen dataclass with:
+
+- `endpoint`: one of `databases.retrieve`, `databases.create`,
+  `data_sources.retrieve`, `data_sources.update`, `data_sources.query`,
+  `data_sources.list_templates`, `views.list`, `views.create`,
+  `views.retrieve`, `views.update`, `pages.retrieve`, `pages.update`,
+  `pages.create`, `pages.properties.retrieve`, `blocks.retrieve`,
+  `blocks.update`, `blocks.children.list`, `blocks.children.append`,
+  `file_uploads.create`, `file_uploads.retrieve`, `file_uploads.send`,
+  `file_uploads.complete`, or `other`. New families may be added in a minor
+  release.
+- `method`: the HTTP method, or `""` if the SDK failed before building a
+  request.
+- `status`: the HTTP status, or `None` when no answer arrived (a timeout or
+  a broken connection).
+- `duration_seconds`: monotonic time the attempt took.
+- `attempt`: 1-based, counting retries of the same read. Always 1 for writes.
+- `rate_limited`: `True` for a `limited` failure or a `rate_limited` code,
+  except when the integration is `blocked`.
+- `retry_after`: the `Retry-After` seconds of a failed attempt, as on
+  `ReadError.retry_after`, or `None`.
+
+An event never holds a URL, query, object or property ID, request or
+response body, header, token, or anything from Notion's error text.
+
+The callback runs on the calling thread, inside the request. An exception
+it raises (an `Exception`, not `KeyboardInterrupt` or other
+`BaseException`) is dropped, counted in `observer_errors`, and does not
+change the result, the error raised, or its context. A request made from
+inside the callback is refused (`fatal`, counted in `refused`). Keep the
+callback quick: it delays the caller.
+
+`reader.counters`, `writer.counters` and `session.counters` return a
+`RequestCounters` snapshot, a frozen dataclass:
+
+| Field | Counts |
+|---|---|
+| `attempts` | HTTP attempts sent, retries included |
+| `succeeded` | Attempts Notion answered successfully, even if the answer then failed a check |
+| `failed` | Failed attempts, as a read-only mapping from `ReadError` kind to count |
+| `rate_limited` | Attempts with `rate_limited` set on their event |
+| `refused` | Requests or retries not sent because of the budget, shared pacing or a request from the callback |
+| `waited_seconds` | Seconds slept for `min_interval_seconds`, shared pacing and retry waits, plus seconds shared pacing waited for the lock on its state, including before a refusal |
+| `observer_errors` | Exceptions the callback raised |
+
+One attempt is one call into the SDK. If that call fails before an HTTP
+request is built, it still counts in `attempts` and uses the budget, and
+its event has an empty `method` and no `status`.
+
+`request_budget` limits the attempts a session sends over its whole life,
+retries and every page of an iteration included. When the next attempt
+would exceed it, nothing is sent: a read raises `ReadError` with kind
+`fatal` (the session will never send again, so retrying does not help; the
+message says the budget is used up), and a write raises `WriteError` with
+kind `fatal` and outcome `not_sent`. The budget does not reset; open a new
+session for more.
+
+## Sessions
+
+`open_session()` in `notion_core.writes` takes the arguments of
+`open_reader()` except `trust_env`, which is always off, as for a writer. It
+returns a `Session` with `reader`, `writer`, `counters` and `close()`, and is
+a context manager. The reader and writer share one SDK client and httpx
+client, one `min_interval_seconds` clock, one shared pacer, one budget and
+one set of counters.
+
+`max_attempts` applies to the reader only. Every write, including the reads
+`update_schema` makes before and after its PATCH, is one attempt and never
+enters the read retry loop. Closing the session, the reader or the writer
+closes all of them; later use raises `ReadError` or `WriteError` with kind
+`closed`. A failure while closing the session raises `ReadError` (`fatal`).
+Use a session from one thread. `open_reader()` and `open_writer()` work as
+before and each open their own connection.
+
+## Shared pacing
+
+`notion_core.pacing.SharedPacer(directory, *, alias, interval_seconds)`
+coordinates sessions in separate processes on one machine. Give every
+process the same absolute directory, alias and interval for one
+integration, and distinct aliases for different integrations:
+
+- `directory`: an existing absolute path. On POSIX it must be a real
+  directory (not a symbolic link) owned by the current user, with no
+  permissions for group or others (mode 0700). It is not created.
+- `alias`: 1 to 64 ASCII letters, digits, `_` or `-`. Use a plain name,
+  never a token or user data. Only its SHA-256 is stored, which does not
+  make it secret.
+- `interval_seconds`: from 0.001 to 30.
+
+Invalid settings raise `ValueError`. Nothing is read or written until the
+first attempt. The pacer keeps one SQLite file, `notion-pacing.sqlite3`, in
+the directory, created with mode 0600 and holding only the alias digest and
+a wall-clock deadline. One pacer may serve several sessions and threads.
+Only shared pacing needs Python's `sqlite3` module.
+
+What it guarantees, for processes using the same directory and alias:
+
+- Turns are granted at least `interval_seconds` apart, by the wall clock,
+  across all of them, so their average request rate is bounded by the
+  interval. Each grant is decided and recorded in one SQLite transaction
+  just before sending. Grants are spaced, not the moments requests leave: a
+  granted request is sent without a further check, so a process delayed
+  between its grant and its send can send close to another, and a request
+  already granted when another process records a cooldown is still sent.
+  Nor is the arrival of requests at Notion or their completion spaced.
+- A `limited` failure (429 or 529) with a usable `Retry-After`, seen by any
+  of them on a read or a write, delays every later grant until it has
+  passed. It extends the shared deadline and never shortens it. A missing
+  or unreadable `Retry-After` adds no cooldown. At most 900 seconds is
+  recorded from one answer; the session that received it still sees the
+  full value in `retry_after`.
+- Waits are bounded. One admission waits at most 30 seconds in total and
+  looks at most 64 times, each look waiting at most 0.25 seconds for
+  another process's transaction. A wait that would pass the bound is not
+  started: the attempt is refused with kind `limited` and `retry_after` set
+  to the remaining cooldown when it is known. Time slept between looks and
+  time each look or recorded cooldown waited for the lock on the state are
+  counted in `waited_seconds`, also when the attempt is then refused.
+- It fails closed. If the directory or file is not private, is a symbolic
+  link or is missing, or the state cannot be read or updated (locked too
+  long, not a database, an invalid stored deadline), nothing is sent: a
+  read raises `ReadError` and a write raises `WriteError` with outcome
+  `not_sent`, both with kind `fatal`. Messages never contain the path.
+- A write that waits is still sent at most once; shared pacing never
+  retries a write.
+- If a cooldown could not be recorded, the error raised for that answer
+  carries the note `The shared cooldown could not be recorded.`, the read
+  is not retried, and the same pacer keeps the cooldown and records it with
+  its next successful look.
+
+What it does not protect:
+
+- Processes running as different OS users cannot share it: the directory
+  and file must belong to one user and admit no one else. Processes on
+  different machines, or with different directories or aliases, do not
+  coordinate.
+- It is not a lock: it cannot recall an admitted request, guarantee
+  fairness between waiters, or limit requests made by code that does not
+  use it.
+- It trusts the wall clock. A deadline more than 900 seconds ahead, as left
+  by a clock that moved back, is treated as 900 seconds ahead.
+- Deleting or replacing the file while sessions run loses recorded
+  cooldowns. A crashed process leaves committed state intact; SQLite rolls
+  back an unfinished transaction.
+- Windows file permissions are not checked; keep the directory private
+  yourself there.
 
 ## Logging
 
@@ -612,8 +797,9 @@ failed readback; never automatically replay the PATCH.
 
 Import `Create`, `Update` and `prepare` from `notion_core.bulk`. Use one open
 `Writer` on one thread, with `min_interval_seconds >= 1 / 3`. Pacing is shared
-with other writes on that writer, not coordinated across clients. Do not use
-it concurrently or from hooks. The caller owns and closes the writer.
+with other writes on that writer and, with a `shared_pacer`, with other
+sessions using the same pacing state. Do not use it concurrently or from
+hooks. The caller owns and closes the writer.
 
 `prepare(writer, items) -> Batch` consumes 1–100 independent items in order,
 snapshotting each before advancing the iterable. It makes no requests. Inspect

@@ -410,7 +410,7 @@ except ReadError as error:
 
 | `kind` | Meaning | Retried |
 |---|---|---|
-| `limited` | Notion is rate limiting (429, 529) | Up to `max_attempts` |
+| `limited` | Notion is rate limiting (429, 529), or a shared cooldown is longer than shared pacing waits | Up to `max_attempts`, if Notion answered |
 | `transient` | A 409 or 5xx, a timeout, a dropped connection, or a successful response that is not JSON | Up to `max_attempts` |
 | `blocked` | Notion is blocking this integration | No |
 | `denied` | The token is invalid or lacks access (401, 403) | No |
@@ -458,6 +458,69 @@ advancing one raises `ReadError` (`closed`). Use one reader per thread.
 | `max_attempts` | `1` | Attempts per request, counting the first. Only `limited` and `transient` are retried; a `Retry-After` over 30 seconds is not waited for, and the error carries it |
 | `min_interval_seconds` | `0` | Least time between two requests on this reader, retries included |
 | `trust_env` | `False` | Let httpx read proxy and certificate settings from the environment |
+| `on_request` | `None` | Called with a `RequestEvent` after each HTTP attempt |
+| `request_budget` | `None` | The most HTTP attempts this session may send |
+| `shared_pacer` | `None` | A `SharedPacer` that paces this session together with other processes |
+
+`open_writer()` takes `on_request`, `request_budget` and `shared_pacer` too.
+Without them, nothing changes.
+
+## Watching, limiting and sharing requests
+
+Each HTTP attempt can be reported, and every session counts its attempts:
+
+```python
+from notion_core import open_reader
+
+
+def record(event):
+    # event.endpoint ("pages.retrieve"), method, status, duration_seconds,
+    # attempt, rate_limited, retry_after. No URL, ID, body, header or token.
+    metrics.observe(event.endpoint, event.status, event.duration_seconds)
+
+
+with open_reader(token=token, on_request=record, request_budget=50) as reader:
+    reader.get_page(page_id)
+    print(reader.counters.attempts, reader.counters.rate_limited)
+```
+
+An exception raised by the callback is dropped and counted in
+`counters.observer_errors`; it never changes the request's outcome. Once the
+budget is used, a read raises `ReadError` (`fatal`) and a write raises
+`WriteError` (`fatal`, `not_sent`) without sending anything.
+
+`open_session()` in `notion_core.writes` opens a reader and a writer over one
+connection, with one pacing clock, budget and set of counters. Writes stay
+single-attempt:
+
+```python
+from notion_core.writes import open_session
+
+with open_session(token=token, max_attempts=3, min_interval_seconds=0.35) as session:
+    page = session.reader.get_page(page_id)
+    session.writer.update_page_properties(page_id, raw_properties=changes)
+```
+
+To pace separate processes on one machine together, give each the same
+`SharedPacer` settings. The directory must be private to one OS user:
+
+```python
+from notion_core.pacing import SharedPacer
+
+pacer = SharedPacer(private_directory, alias="main", interval_seconds=0.35)
+with open_reader(token=token, shared_pacer=pacer) as reader:
+    ...
+```
+
+Their turns are then granted at least `interval_seconds` apart, which bounds
+their average request rate, and a `Retry-After` one of them receives delays
+the others' later turns. Only grants are spaced: a granted request is sent
+without a further check, so a process delayed between its grant and its
+send can send close to another, and a request already granted when another
+process records a cooldown is still sent. Processes running as
+different OS users cannot share pacing. See the
+[reference](https://github.com/layline-dev/notion-core/blob/main/docs/reference.md#request-events-counters-and-budget)
+for the details.
 
 ## Security and logging
 
@@ -479,15 +542,17 @@ in the [reference](https://github.com/layline-dev/notion-core/blob/main/docs/ref
 Python 3.11 to 3.14, notion-client 3.1 and later 3.x, httpx 0.28.1 and later
 0.x. The public API includes:
 
-- `open_reader`, `Reader` (as a type), `ReadError`, `Schema`, `Document` and
-  `__version__` at the package root;
+- `open_reader`, `Reader` (as a type), `ReadError`, `Schema`, `Document`,
+  `RequestEvent`, `RequestCounters` and `__version__` at the package root;
 - `Block` and `DocumentIssue` in `notion_core.document`;
 - `validate`, `encode`, `decode` and `DateRange` in `notion_core.values`;
 - `text`, `paragraph`, `heading`, `bulleted_item`, `numbered_item`, `to_do`,
   `quote` and `divider` in `notion_core.blocks`;
 - `UploadReference`, `image_block`, `file_block`, `files_entry` and `page_cover`
   in `notion_core.media`;
-- `open_writer`, `Writer` (as a type) and `WriteError` in `notion_core.writes`;
+- `open_writer`, `Writer` (as a type), `WriteError`, `open_session` and
+  `Session` (as a type) in `notion_core.writes`;
+- `SharedPacer` in `notion_core.pacing`;
 - `prepare`, `Batch`, `Result`, `Report`, `Create`, `Update`, `AppendChildren`,
   `UpdateBlock`, `UpdateSchema`, `CreateView`, `CreateLinkedView` and `UpdateView`
   in `notion_core.bulk`.

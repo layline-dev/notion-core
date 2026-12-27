@@ -11,16 +11,19 @@ from notion_core import (
     _failures,
     _provisioning,
     _reader,
+    _requests,
     _responses,
     _schema_updates,
     _uploads,
 )
 from notion_core import _write_payloads as _payloads
 from notion_core._errors import Kind, ReadError
+from notion_core._requests import RequestCounters
 from notion_core.media import UploadReference
+from notion_core.pacing import SharedPacer
 from notion_core.schema import Schema as _Schema
 
-__all__ = ["WriteError", "Writer", "open_writer"]
+__all__ = ["Session", "WriteError", "Writer", "open_session", "open_writer"]
 
 _Outcome = Literal["not_sent", "rejected", "unknown"]
 
@@ -61,13 +64,17 @@ def _failure(error: ReadError) -> WriteError:
     kind = error.kind
     if error.code == "rate_limited" and kind != "blocked":
         kind = "limited"
-    return WriteError(
+    failure = WriteError(
         kind,
         "rejected" if rejected else "unknown",
         status=status,
         code=error.code,
         retry_after=error.retry_after,
     )
+    # Only this package's own notes, such as an unrecorded shared cooldown.
+    for note in getattr(error, "__notes__", ()):
+        failure.add_note(note)
+    return failure
 
 
 def _parent(parent: Mapping[str, str], token: str) -> dict[str, str]:
@@ -176,6 +183,9 @@ class Writer:
         notion_version: str = "2025-09-03",
         timeout_seconds: float = 30.0,
         min_interval_seconds: float = 0.0,
+        on_request: _requests.Observer | None = None,
+        request_budget: int | None = None,
+        shared_pacer: SharedPacer | None = None,
     ) -> None:
         # Compose rather than inherit: share setup, pacing, one SDK and
         # cleanup without exposing reads or entering the read retry loop.
@@ -185,12 +195,27 @@ class Writer:
                 notion_version=notion_version,
                 timeout_seconds=timeout_seconds,
                 min_interval_seconds=min_interval_seconds,
+                on_request=on_request,
+                request_budget=request_budget,
+                shared_pacer=shared_pacer,
             )
         except ReadError as exc:
             failure = WriteError(exc.kind, "not_sent")
         else:
             return
         raise failure
+
+    @classmethod
+    def _over(cls, session: _reader.Reader) -> "Writer":
+        """A writer sending through an existing session, one attempt each."""
+        writer = cls.__new__(cls)
+        writer._session = session._sibling(max_attempts=1)
+        return writer
+
+    @property
+    def counters(self) -> RequestCounters:
+        """A snapshot of this session's request counters."""
+        return self._session.counters
 
     def _ensure_open(self) -> None:
         if self._session._closed:
@@ -629,18 +654,28 @@ class Writer:
     ) -> dict[str, Any]:
         session = self._session
         outcome: _Outcome = "not_sent"
+        refusal: ReadError | None = None
         try:
-            session._pace()
-            self._ensure_open()
-            if before_send is not None:
-                before_send()
-            outcome = "unknown"
-            result = session._attempt(send)
+            try:
+                session._prepare()
+            except ReadError as exc:
+                # Budget or shared pacing: refused before anything was sent.
+                refusal = exc
+            if refusal is None:
+                self._ensure_open()
+                if before_send is not None:
+                    before_send()
+                outcome = "unknown"
+                result = session._attempt(send)
         except Exception:
             # A clock failure after sending cannot establish non-delivery.
             failure = WriteError("fatal", outcome)
         else:
-            if isinstance(result, _failures.Failure):
+            if refusal is not None:
+                failure = WriteError(
+                    refusal.kind, "not_sent", retry_after=refusal.retry_after
+                )
+            elif isinstance(result, _failures.Failure):
                 failure = _failure(result.error)
             else:
                 try:
@@ -660,11 +695,99 @@ def open_writer(
     notion_version: str = "2025-09-03",
     timeout_seconds: float = 30.0,
     min_interval_seconds: float = 0.0,
+    on_request: _requests.Observer | None = None,
+    request_budget: int | None = None,
+    shared_pacer: SharedPacer | None = None,
 ) -> Writer:
-    """Open a writer without making a request. No redirects, proxies or retries."""
+    """Open a writer without making a request. No redirects, proxies or retries.
+
+    `on_request`, `request_budget` and `shared_pacer` work as for
+    `open_reader()`. A write the budget or shared pacing refuses raises
+    `WriteError` with outcome `not_sent`.
+    """
     return Writer(
         token=token,
         notion_version=notion_version,
         timeout_seconds=timeout_seconds,
         min_interval_seconds=min_interval_seconds,
+        on_request=on_request,
+        request_budget=request_budget,
+        shared_pacer=shared_pacer,
     )
+
+
+class Session:
+    """A reader and a writer over one connection. Use `open_session()`.
+
+    Both send through one SDK client, one pacing clock, one optional shared
+    pacer, one budget and one set of counters. Closing the session, the
+    reader or the writer closes all three. Use it from one thread.
+    """
+
+    def __init__(self, reader: _reader.Reader) -> None:
+        self._reader = reader
+        self._writer = Writer._over(reader)
+
+    def __repr__(self) -> str:
+        return "<Session closed>" if self._reader._closed else "<Session open>"
+
+    @property
+    def reader(self) -> _reader.Reader:
+        """The reader. Reads retry as `max_attempts` allows."""
+        return self._reader
+
+    @property
+    def writer(self) -> Writer:
+        """The writer. Every write is one attempt, never retried."""
+        return self._writer
+
+    @property
+    def counters(self) -> RequestCounters:
+        """A snapshot of the counters both halves share."""
+        return self._reader.counters
+
+    def __enter__(self) -> "Session":
+        self._reader.__enter__()
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        self._reader.__exit__(exc_type, exc, traceback)
+
+    def close(self) -> None:
+        """Close both halves. A failure raises `ReadError` with kind `fatal`."""
+        self._reader.close()
+
+
+def open_session(
+    *,
+    token: str,
+    notion_version: str = "2025-09-03",
+    timeout_seconds: float = 30.0,
+    max_attempts: int = 1,
+    min_interval_seconds: float = 0.0,
+    on_request: _requests.Observer | None = None,
+    request_budget: int | None = None,
+    shared_pacer: SharedPacer | None = None,
+) -> Session:
+    """Open a reader and a writer that share one connection. Sends nothing.
+
+    Arguments are those of `open_reader()`, except that `trust_env` is
+    always off, as for a writer. `max_attempts` applies to reads only. An
+    unusable argument raises `ReadError` with kind `invalid`.
+    """
+    reader = _reader.open_reader(
+        token=token,
+        notion_version=notion_version,
+        timeout_seconds=timeout_seconds,
+        max_attempts=max_attempts,
+        min_interval_seconds=min_interval_seconds,
+        on_request=on_request,
+        request_budget=request_budget,
+        shared_pacer=shared_pacer,
+    )
+    return Session(reader)

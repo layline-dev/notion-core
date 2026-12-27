@@ -7,9 +7,19 @@ with `_` are internal and may change in any release.
 
 from notion_core._errors import ReadError
 from notion_core._reader import Reader, open_reader
+from notion_core._requests import RequestCounters, RequestEvent
 from notion_core.document import Document
 from notion_core.schema import Schema
 
-__all__ = ["Document", "ReadError", "Reader", "Schema", "__version__", "open_reader"]
+__all__ = [
+    "Document",
+    "ReadError",
+    "Reader",
+    "RequestCounters",
+    "RequestEvent",
+    "Schema",
+    "__version__",
+    "open_reader",
+]
 
 __version__ = "0.3.0"
