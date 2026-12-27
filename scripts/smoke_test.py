@@ -32,6 +32,8 @@ assert "notion_core" not in sys.modules, "notion_core imported before the guard"
 import importlib.util  # noqa: E402
 import inspect  # noqa: E402
 import json  # noqa: E402
+import os  # noqa: E402
+import tempfile  # noqa: E402
 from importlib import metadata  # noqa: E402
 from io import BytesIO  # noqa: E402
 from pathlib import Path  # noqa: E402
@@ -40,8 +42,14 @@ from unittest import mock  # noqa: E402
 import httpx  # noqa: E402
 
 import notion_core  # noqa: E402
-from notion_core import _reader, blocks, bulk, media, values  # noqa: E402
-from notion_core.writes import WriteError, Writer, open_writer  # noqa: E402
+from notion_core import _reader, blocks, bulk, media, pacing, values  # noqa: E402
+from notion_core.writes import (  # noqa: E402
+    Session,
+    WriteError,
+    Writer,
+    open_session,
+    open_writer,
+)
 
 location = Path(notion_core.__file__).resolve()
 assert "site-packages" in location.parts, f"imported from the source tree: {location}"
@@ -510,6 +518,40 @@ assert json.loads(seen[-1].content) == journal["interrupted"]["intent"] | {
     "database_id": second_db,
     "data_source_id": second_id,
 }
+
+# One session for reads and writes, with events, a budget and shared pacing
+# in a private temporary directory.
+seen.clear()
+answers = iter([created, created])
+events: list[notion_core.RequestEvent] = []
+runtime = _reader._Runtime(transport=httpx.MockTransport(content))
+with tempfile.TemporaryDirectory() as private:
+    os.chmod(private, 0o700)
+    pacer = pacing.SharedPacer(private, alias="smoke", interval_seconds=0.001)
+    with (
+        mock.patch.object(_reader, "_runtime", lambda: runtime),
+        open_session(
+            token=TOKEN, on_request=events.append, request_budget=2, shared_pacer=pacer
+        ) as session,
+    ):
+        assert isinstance(session, Session)
+        assert session.writer.create_page(parent=page_parent, raw_properties={})
+        assert session.reader.get_page(created["id"]) == created
+        try:
+            session.reader.get_page(created["id"])
+        except notion_core.ReadError as error:
+            assert error.kind == "fatal"
+        else:
+            raise AssertionError("the budget was not applied")
+        counters = session.counters
+    assert (Path(private) / pacing.FILENAME).is_file()
+assert isinstance(counters, notion_core.RequestCounters)
+assert (counters.attempts, counters.succeeded, counters.refused) == (2, 2, 1)
+assert [(e.endpoint, e.method, e.status) for e in events] == [
+    ("pages.create", "POST", 200),
+    ("pages.retrieve", "GET", 200),
+]
+assert len(seen) == 2
 
 # The guard itself, so a broken guard cannot pass silently.
 try:

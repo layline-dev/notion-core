@@ -6,10 +6,11 @@ one attempt here is exactly one HTTP request.
 
 import contextlib
 import logging
+import math
 import random
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from functools import partial
 from types import TracebackType
@@ -18,9 +19,18 @@ from typing import Any, cast
 import httpx
 from notion_client import Client
 
-from notion_core import _checks, _document, _failures, _projection, _responses
+from notion_core import (
+    _checks,
+    _document,
+    _failures,
+    _projection,
+    _requests,
+    _responses,
+)
 from notion_core._errors import ReadError
+from notion_core._requests import Observer, RequestCounters
 from notion_core.document import Document
+from notion_core.pacing import SharedPacer
 from notion_core.schema import Schema
 
 logger = logging.getLogger("notion_core")
@@ -104,12 +114,19 @@ class Reader:
     threads; give each thread its own.
     """
 
-    def __init__(self, token: str, settings: Settings, runtime: _Runtime) -> None:
+    def __init__(
+        self,
+        token: str,
+        settings: Settings,
+        runtime: _Runtime,
+        state: _requests.State | None = None,
+    ) -> None:
         self._token = token
         self._settings = settings
         self._runtime = runtime
-        self._closed = False
-        self._last_request: float | None = None
+        # Pacing, counters and the closed flag, shared with any writer or
+        # reader built over the same connection.
+        self._state = state or _requests.State(None, None, None)
         self._on_rate_limit: Callable[[], None] | None = None
         # Redirects are never followed and, unless asked, proxy and
         # certificate settings in the environment are ignored: the token goes
@@ -155,6 +172,28 @@ class Reader:
             if cleanup is not None:
                 failure = f"{failure}; closing also failed: {cleanup}"
             raise _setup_failed(failure)
+        self._state.install(self._http)
+
+    @property
+    def _closed(self) -> bool:
+        return self._state.closed
+
+    def _sibling(self, *, max_attempts: int) -> "Reader":
+        """Another view of this session: same connection, pacing and counters."""
+        view = object.__new__(Reader)
+        view._token = self._token
+        view._settings = replace(self._settings, max_attempts=max_attempts)
+        view._runtime = self._runtime
+        view._state = self._state
+        view._on_rate_limit = None
+        view._http = self._http
+        view._sdk = self._sdk
+        return view
+
+    @property
+    def counters(self) -> RequestCounters:
+        """A snapshot of this session's request counters."""
+        return self._state.counters()
 
     def _close_http(self) -> str | None:
         """Close the httpx client; the type of any ordinary failure, or None."""
@@ -195,7 +234,7 @@ class Reader:
         """
         if self._closed:
             return
-        self._closed = True
+        self._state.closed = True
         failures: list[str] = []
         try:
             try:
@@ -448,8 +487,8 @@ class Reader:
         attempt = 1
         while True:
             self._ensure_open()
-            self._pace()
-            outcome = self._attempt(call)
+            self._prepare()
+            outcome = self._attempt(call, attempt)
             if not isinstance(outcome, _failures.Failure):
                 return outcome
             error, wait = outcome
@@ -461,6 +500,11 @@ class Reader:
                 delay = wait
             else:
                 raise error
+            if not self._state.has_budget():
+                # Nothing more would be sent, so nothing more is waited for.
+                self._state.refused += 1
+                error.add_note("Not retried: the request budget is used up.")
+                raise error
             logger.info(
                 "Notion read failed (%s, %s), attempt %d of %d; retry backoff %.2f s.",
                 error.kind,
@@ -469,30 +513,81 @@ class Reader:
                 self._settings.max_attempts,
                 delay,
             )
-            self._runtime.sleep(delay)
+            self._wait(delay)
             attempt += 1
 
-    def _attempt(self, call: Callable[[], object]) -> object:
+    def _prepare(self) -> None:
+        """Everything before an attempt: budget, session and shared pacing.
+
+        Raises `ReadError` if the attempt may not be sent. Nothing has been
+        sent then, for a read or a write.
+        """
+        refusal = self._state.refusal()
+        if refusal is not None:
+            raise refusal
+        self._pace()
+        pacer = self._state.pacer
+        if pacer is not None:
+            try:
+                pacer._acquire(self._runtime.monotonic, self._wait, self._waited)
+            except ReadError:
+                self._state.refused += 1
+                raise
+
+    def _attempt(self, call: Callable[[], object], attempt: int = 1) -> object:
         # A failure is returned, not raised, and classified only after the
         # handler has ended. Nothing raised from here on can carry the SDK or
         # httpx error as its context: those hold Notion's message text and
         # the request. The caller raises the ReadError, also outside.
+        state = self._state
+        state.started()
+        begun = self._observed_start()
+        failed: Exception | None = None
+        result: object = None
         try:
             result = call()
         except Exception as error:
             failed = error
-        else:
-            # Signal bulk before read or write validation can reject the receipt.
-            if (
-                self._on_rate_limit is not None
-                and isinstance(result, dict)
-                and result.get("code") == "rate_limited"
-            ):
-                self._on_rate_limit()
-            return result
         finally:
-            self._last_request = self._runtime.monotonic()
-        return self._classify(failed)
+            ended = self._runtime.monotonic()
+            state.last_request = ended
+        duration = 0.0 if begun is None else ended - begun
+        if failed is None:
+            # Signal bulk before read or write validation can reject the receipt.
+            limited = _requests.is_limited(None, result)
+            if limited and self._on_rate_limit is not None:
+                self._on_rate_limit()
+            state.ended(attempt, duration, None, limited=limited)
+            return result
+        failure = self._classify(failed)
+        failure = self._share_cooldown(failure)
+        state.ended(
+            attempt,
+            duration,
+            failure.error,
+            limited=_requests.is_limited(failure.error, None),
+        )
+        return failure
+
+    def _observed_start(self) -> float | None:
+        # Read only for an observer, and never allowed to stop the request:
+        # without one, the clock is consulted exactly as before.
+        if self._state.observer is None:
+            return None
+        try:
+            return self._runtime.monotonic()
+        except Exception:
+            return None
+
+    def _share_cooldown(self, failure: _failures.Failure) -> _failures.Failure:
+        pacer = self._state.pacer
+        if pacer is None or failure.error.kind != "limited" or failure.wait is None:
+            return failure
+        if pacer._defer(failure.wait, self._runtime.monotonic, self._waited):
+            return failure
+        # The other sessions cannot see this cooldown: do not retry into it.
+        failure.error.add_note("The shared cooldown could not be recorded.")
+        return _failures.Failure(failure.error, math.inf)
 
     def _classify(self, error: Exception) -> _failures.Failure:
         # A bug or an odd answer while classifying becomes a fatal ReadError
@@ -507,10 +602,19 @@ class Reader:
 
     def _pace(self) -> None:
         interval = self._settings.min_interval_seconds
-        if interval and self._last_request is not None:
-            wait = interval - (self._runtime.monotonic() - self._last_request)
+        last = self._state.last_request
+        if interval and last is not None:
+            wait = interval - (self._runtime.monotonic() - last)
             if wait > 0:
-                self._runtime.sleep(wait)
+                self._wait(wait)
+
+    def _wait(self, seconds: float) -> None:
+        self._runtime.sleep(seconds)
+        self._waited(seconds)
+
+    def _waited(self, seconds: float) -> None:
+        # Sleeps, and the time shared pacing waited for its state's lock.
+        self._state.waited += seconds
 
 
 def _cursor(cursor: str | None) -> dict[str, str]:
@@ -525,6 +629,9 @@ def open_reader(
     max_attempts: int = 1,
     min_interval_seconds: float = 0.0,
     trust_env: bool = False,
+    on_request: Observer | None = None,
+    request_budget: int | None = None,
+    shared_pacer: SharedPacer | None = None,
 ) -> Reader:
     """Open a read session. Use the reader as a context manager.
 
@@ -544,6 +651,12 @@ def open_reader(
       and the start of the next on this reader. Up to 86 400.
     - `trust_env`: read proxy and certificate settings from the environment,
       as httpx does.
+    - `on_request`: called with one `RequestEvent` after each HTTP attempt.
+      An exception it raises is dropped and counted.
+    - `request_budget`: the most HTTP attempts this session may send. A read
+      that would exceed it is not sent and raises `ReadError` (`fatal`).
+    - `shared_pacer`: a `notion_core.pacing.SharedPacer` that paces this
+      session together with sessions in other processes.
     """
     settings = Settings(
         notion_version=_checks.notion_version(notion_version),
@@ -552,4 +665,25 @@ def open_reader(
         min_interval_seconds=_checks.min_interval_seconds(min_interval_seconds),
         trust_env=_checks.trust_env(trust_env),
     )
-    return Reader(_checks.token(token), settings, _runtime())
+    state = coordination(on_request, request_budget, shared_pacer)
+    return Reader(_checks.token(token), settings, _runtime(), state)
+
+
+def coordination(
+    on_request: Observer | None,
+    request_budget: int | None,
+    shared_pacer: SharedPacer | None,
+) -> _requests.State:
+    """Check the request options and build the state they share."""
+    # The checks hold at runtime whatever the annotations promise.
+    if on_request is not None and not callable(on_request):
+        raise _checks.invalid("on_request must be a callable or None.")
+    if request_budget is not None and (
+        isinstance(request_budget, bool)
+        or not isinstance(request_budget, int)
+        or request_budget < 1
+    ):
+        raise _checks.invalid("request_budget must be a positive integer or None.")
+    if shared_pacer is not None and not isinstance(shared_pacer, SharedPacer):
+        raise _checks.invalid("shared_pacer must be a SharedPacer or None.")
+    return _requests.State(on_request, request_budget, shared_pacer)
