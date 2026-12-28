@@ -2,7 +2,7 @@ from datetime import UTC, datetime, timedelta, tzinfo
 
 import pytest
 
-from notion_core import ReadError, _responses, media
+from notion_core import ReadError, _upload_receipts, media
 from tests.fake_notion import BLOCK_ID, PAGE_ID, ok
 
 
@@ -23,20 +23,20 @@ from tests.fake_notion import BLOCK_ID, PAGE_ID, ok
 def test_invalid_hosted_address(address):
     hosted = {"type": "file", "file": {"url": f"https://{address}"}}
     with pytest.raises(ValueError):
-        _responses.attachment(hosted, BLOCK_ID)
+        _upload_receipts.attachment(hosted, BLOCK_ID)
 
 
 def test_signed_url_not_passed_to_cached_parser(monkeypatch):
     parsed = []
-    split = _responses.urlsplit
+    split = _upload_receipts.urlsplit
 
     def capture(value):
         parsed.append(value)
         return split(value)
 
-    monkeypatch.setattr(_responses, "urlsplit", capture)
+    monkeypatch.setattr(_upload_receipts, "urlsplit", capture)
     url = "https://[::1]:443/private?sig=synthetic#fragment"
-    _responses.attachment({"type": "file", "file": {"url": url}}, BLOCK_ID)
+    _upload_receipts.attachment({"type": "file", "file": {"url": url}}, BLOCK_ID)
     assert all("private" not in value and "sig=" not in value for value in parsed)
 
 

@@ -5,7 +5,13 @@ from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
-from notion_core import _checks, _provisioning, _responses, _schema_updates, writes
+from notion_core import (
+    _checks,
+    _provisioning,
+    _responses,
+    _schema_updates,
+    _write_requests,
+)
 from notion_core import _write_payloads as _payloads
 from notion_core.schema import Schema
 
@@ -90,7 +96,7 @@ Item = (
 def completion(value: dict[str, Any]) -> None:
     _responses.check_request_status(value)
     for metadata in (value, value.get("request_status", {})):
-        _responses._check_terminal_metadata(metadata)
+        _responses.check_terminal_metadata(metadata)
         for marker in ("incomplete", "is_incomplete"):
             if metadata.get(marker, False) is not False:
                 raise ValueError
@@ -101,8 +107,8 @@ def schema_identity(raw: dict[str, Any], token: str) -> None:
     if {"page_id", "view_id", "block_id", "parent_id"} & raw.keys():
         raise ValueError
     if "data_source_id" in raw:
-        _responses._identity(raw["data_source_id"], token, raw["id"])
-    _responses._parent(raw, "database_id", token, None)
+        _responses.identity(raw["data_source_id"], token, raw["id"])
+    _responses.parent_uuid(raw, "database_id", token, None)
 
 
 def _check_uploads(value: object) -> None:
@@ -176,7 +182,7 @@ class Identities:
 def detach(item: Item, ids: Identities, version: str) -> Item:
     key, token = item.key, ids.token
     if isinstance(item, (Create, Update)):
-        props = writes._properties(item.raw_properties)
+        props = _write_requests.page_properties(item.raw_properties)
         if not props:
             raise ValueError
         _provisioning.check_token(props, token)
@@ -186,7 +192,7 @@ def detach(item: Item, ids: Identities, version: str) -> Item:
         if isinstance(item, Update):
             _payloads.check_size(body)
             return Update(key, ids.reserve(item.page_id, "page_id", update=True), props)
-        parent = writes._parent(item.parent, token)
+        parent = _write_requests.page_parent(item.parent, token)
         ids.reserve(parent["data_source_id"], "data_source_id")
         body["parent"] = parent
         if item.children is not None:
@@ -197,7 +203,7 @@ def detach(item: Item, ids: Identities, version: str) -> Item:
         target = ids.reserve(item.parent_id, "parent_id")
         children = _children(item.children, token)
         after = ids.anchor(item.after)
-        writes._append_body(target, children, after, version)
+        _write_requests.append_body(target, children, after, version)
         return AppendChildren(key, target, children, after)
     if isinstance(item, UpdateBlock):
         target = ids.reserve(item.block_id, "block_id", update=True)

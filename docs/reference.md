@@ -821,10 +821,20 @@ failed readback; never automatically replay the PATCH.
 ## Bulk writes
 
 Import `Create`, `Update` and `prepare` from `notion_core.bulk`. Use one open
-`Writer` on one thread, with `min_interval_seconds >= 1 / 3`. Pacing is shared
+`Writer` on one thread. A batch spaces its requests at least `1 / 3` second
+apart (Notion's documented average of three requests a second); a writer
+with a longer `min_interval_seconds` keeps its own. Pacing is shared
 with other writes on that writer and, with a `shared_pacer`, with other
 sessions using the same pacing state. Do not use it concurrently or from
 hooks. The caller owns and closes the writer.
+
+A batch is a journaled executor. It calls your `checkpoint` before each
+write and again with its outcome. Persist the intent before acknowledging
+it; if execution stops before an outcome is recorded, reconcile that intent
+before deciding whether another write is safe. For a few writes you do not
+need to journal, call the `Writer` methods in a loop instead. The batch
+uses the writer's request history for its pacing but does not change the
+interval of later direct `Writer` calls.
 
 `prepare(writer, items) -> Batch` consumes 1–100 independent items in order,
 snapshotting each before advancing the iterable. It makes no requests. Inspect

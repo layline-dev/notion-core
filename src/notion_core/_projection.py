@@ -109,7 +109,7 @@ def _value(prop: object, token: str) -> None:
             elif isinstance(item, dict):
                 _complete(item)
                 if kind == "relation":
-                    _responses._identity(item.get("id"), token)
+                    _responses.identity(item.get("id"), token)
             elif kind == "relation":
                 raise malformed("Invalid selected relation.")
 
@@ -124,7 +124,7 @@ def page(
     bindings: dict[str, tuple[str, str]] | None = None,
 ) -> UUID:
     _complete(item)
-    uid = _responses._identity(item.get("id"), token, target)
+    uid = _responses.identity(item.get("id"), token, target)
     if source is not None:
         parent = item.get("parent")
         if (
@@ -133,9 +133,9 @@ def page(
             or {"page_id", "block_id", "workspace"}.intersection(parent)
         ):
             raise malformed("Invalid query parent.")
-        _responses._identity(parent.get("data_source_id"), token, source)
+        _responses.identity(parent.get("data_source_id"), token, source)
         if "database_id" in parent:
-            _responses._identity(parent["database_id"], token)
+            _responses.identity(parent["database_id"], token)
     props = item.get("properties")
     if not isinstance(props, dict):
         raise malformed("Missing selected properties.")

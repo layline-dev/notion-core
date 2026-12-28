@@ -2,8 +2,49 @@ import importlib
 import subprocess
 import sys
 from importlib import metadata, resources
+from typing import get_type_hints
+
+import pytest
 
 import notion_core
+from notion_core import writes
+
+
+def test_type_hints_of_the_session_classes_resolve() -> None:
+    # Inherited annotations of the private base classes must resolve too.
+    for cls in (notion_core.Reader, writes.Writer, writes.Session):
+        assert get_type_hints(cls) is not None, cls.__name__
+
+
+@pytest.mark.parametrize(
+    "first",
+    [
+        "notion_core",
+        "notion_core._sending",
+        "notion_core._reader",
+        "notion_core._structure_writes",
+        "notion_core.writes",
+        "notion_core.bulk",
+    ],
+)
+def test_any_module_can_be_imported_first(first: str) -> None:
+    # `_reader` and `_sending` import each other; no import order may break.
+    code = (
+        f"import {first}\n"
+        "from typing import get_type_hints\n"
+        "import notion_core\n"
+        "from notion_core import writes\n"
+        "get_type_hints(notion_core.Reader)\n"
+        "get_type_hints(writes.Writer)\n"
+    )
+    result = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_public_names() -> None:

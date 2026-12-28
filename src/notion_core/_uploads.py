@@ -7,7 +7,7 @@ from functools import partial
 from io import BytesIO
 from typing import TYPE_CHECKING, Any, Protocol
 
-from notion_core import _responses, _write_payloads
+from notion_core import _upload_receipts, _write_payloads
 from notion_core.media import UploadReference
 
 if TYPE_CHECKING:
@@ -91,12 +91,12 @@ class Upload:
         self.stage = stage
 
         def receipt(result: object) -> dict[str, Any]:
-            item = _responses.upload_identity(
+            item = _upload_receipts.upload_identity(
                 result, self.writer._session._token, self.uid
             )
             if self.uid is None:
                 self.uid = item["id"]
-            reported = _responses.checked_upload_progress(item)
+            reported = _upload_receipts.checked_upload_progress(item)
             if item["status"] != expected or item.get("in_trash"):
                 raise ValueError
             # Single sends declare no multipart count; zero multipart work is valid.
@@ -115,7 +115,7 @@ class Upload:
                 ):
                     raise ValueError
             if "expiry_time" in item:
-                deadline = _responses.expiry(item["expiry_time"])
+                deadline = _upload_receipts.expiry(item["expiry_time"])
                 if deadline is not None or expected == "uploaded":
                     self.deadline = deadline
             self._current()

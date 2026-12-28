@@ -4,6 +4,7 @@ import math
 import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
+from datetime import datetime
 from typing import Any, Literal, Self, TypeAlias, get_args
 from uuid import UUID
 
@@ -106,23 +107,39 @@ def prepare(writer: Writer, items: Iterable[Operation]) -> "Batch":
     return Batch(writer, items)
 
 
+# The least time between a batch's requests: Notion's documented average
+# rate limit is three requests a second.
+_INTERVAL_SECONDS = 1 / 3
+
+
 def _plan(
     writer: Writer, items: Iterable[_ops.Item]
-) -> tuple[tuple[_ops.Item, ...], "_Identities"]:
+) -> tuple[tuple[_ops.Item, ...], "_Identities", Writer]:
     try:
-        if (
-            not isinstance(writer, Writer)
-            or writer._session._settings.min_interval_seconds < 1 / 3
-        ):
+        if not isinstance(writer, Writer):
             raise ValueError
         ids = _Identities(writer._session._token)
         steps = _snapshot(items, ids, writer._session._settings.notion_version)
         writer._ensure_open()
+        paced = _paced(writer)
     except Exception:
         failure = WriteError("invalid", "not_sent")
     else:
-        return steps, ids
+        return steps, ids, paced
     raise failure
+
+
+def _paced(writer: Writer) -> Writer:
+    """`writer`, or a view of its session spacing requests by the batch minimum."""
+    session = writer._session
+    if session._settings.min_interval_seconds >= _INTERVAL_SECONDS:
+        return writer
+    view = Writer.__new__(Writer)
+    view._session = session._sibling(
+        max_attempts=session._settings.max_attempts,
+        min_interval_seconds=_INTERVAL_SECONDS,
+    )
+    return view
 
 
 class _Identities(_ops.Identities):
@@ -132,7 +149,7 @@ class _Identities(_ops.Identities):
         uid = self.reserve(page["id"], "page_id", new=isinstance(step, Create))
         identity = UUID(uid)
         if "page_id" in page:
-            _responses._identity(page["page_id"], token, uid)
+            _responses.identity(page["page_id"], token, uid)
         if isinstance(step, Create) and "parent" not in page:
             raise ValueError
         if {"block_id", "parent_id", "view_id"} & page.keys():
@@ -173,7 +190,7 @@ class _Identities(_ops.Identities):
             if name in parent:
                 ids[name] = self.reserve(parent[name], name)
             if name in page and name != "page_id":
-                _responses._identity(page[name], token, parent.get(name))
+                _responses.identity(page[name], token, parent.get(name))
                 ids[name] = self.reserve(page[name], name)
         if any(UUID(other) == identity for other in ids.values()):
             raise ValueError
@@ -193,13 +210,13 @@ class _Identities(_ops.Identities):
             raise ValueError
         uid = self.reserve(block["id"], "block_id", new=new)
         if "block_id" in block:
-            _responses._identity(block["block_id"], self.token, uid)
+            _responses.identity(block["block_id"], self.token, uid)
         if "parent" in block:
             role = block["parent"]["type"]
             if role not in ("block_id", "page_id"):
                 raise ValueError
             # A top-level block_id echoes the block, not its parent.
-            if _responses._parent(
+            if _responses.parent_uuid(
                 {"parent": block["parent"]}, role, self.token, None
             ) == UUID(uid):
                 raise ValueError
@@ -308,46 +325,58 @@ def _dispatch(writer: Writer, step: _ops.Item, reserved: _Identities) -> Result:
     return reserved.view(view, step)
 
 
+class _Watch:
+    """What one operation's requests showed: backpressure and read failures.
+
+    Writer intentionally drops unusable delays and successful headers, so
+    the operation is observed here instead; the header text is never exposed.
+    """
+
+    def __init__(self, token: str) -> None:
+        self._token = token
+        self.header: str | None = None
+        self.limited = False
+        self.read_error: ReadError | None = None
+
+    def response(self, response: httpx.Response) -> None:
+        self.header = response.headers.get("retry-after")
+        self.limited = (
+            self.limited
+            or self.header is not None
+            or response.status_code in (429, 529)
+        )
+
+    def rate_limited(self) -> None:
+        self.limited = True
+
+    def schema(self, value: dict[str, Any] | ReadError, final: bool) -> None:
+        if isinstance(value, ReadError):
+            self.read_error = value
+            self.limited = (
+                self.limited or value.kind == "limited" or value.code == "rate_limited"
+            )
+            return
+        if self.limited and not final:
+            raise ReadError("limited", "Backpressure during schema update.")
+        _ops.schema_identity(value, self._token)
+
+
 def _attempt(
     writer: Writer, step: _ops.Item, reserved: _Identities
 ) -> tuple[Result, _Stop | None]:
-    # Writer intentionally drops unusable delays and successful headers.
-    # Observe only this operation; never expose the header text.
     session = writer._session
     hooks = session._http.event_hooks["response"]
-    header: str | None = None
-    limited = False
-    read_error: ReadError | None = None
-
-    def observe(response: httpx.Response) -> None:
-        nonlocal header, limited
-        header = response.headers.get("retry-after")
-        limited = limited or header is not None or response.status_code in (429, 529)
-
-    def mark_limited() -> None:
-        nonlocal limited
-        limited = True
-
-    def guard(value: dict[str, Any] | ReadError, final: bool) -> None:
-        nonlocal limited, read_error
-        if isinstance(value, ReadError):
-            read_error = value
-            limited = limited or value.kind == "limited" or value.code == "rate_limited"
-            return
-        if limited and not final:
-            raise ReadError("limited", "Backpressure during schema update.")
-        _ops.schema_identity(value, session._token)
-
+    watch = _Watch(session._token)
     previous = writer._schema_guard
     previous_limit = session._on_rate_limit
     try:
-        hooks.append(observe)
-        session._on_rate_limit = mark_limited
+        hooks.append(watch.response)
+        session._on_rate_limit = watch.rate_limited
         if isinstance(step, UpdateSchema):
-            writer._schema_guard = guard
+            writer._schema_guard = watch.schema
         result = _dispatch(writer, step, reserved)
     except WriteError as exc:
-        detail = read_error or exc
+        detail = watch.read_error or exc
         result = replace(
             _initial(step),
             outcome=exc.outcome,
@@ -363,10 +392,17 @@ def _attempt(
     finally:
         session._on_rate_limit = previous_limit
         writer._schema_guard = previous
-        hooks.remove(observe)
+        hooks.remove(watch.response)
+    return _settle(result, watch.header, watch.limited, session._runtime.now)
+
+
+def _settle(
+    result: Result, header: str | None, limited: bool, now: Callable[[], datetime]
+) -> tuple[Result, _Stop | None]:
+    """Add backpressure to one attempt's result and decide whether to stop."""
     if header is not None and result.retry_after is None:
         try:
-            delay = _failures.retry_after_seconds(header, session._runtime.now)
+            delay = _failures.retry_after_seconds(header, now)
         except Exception:
             delay = None  # Even an unreadable delay stops the batch.
         if delay is not None and math.isfinite(delay):
@@ -408,8 +444,7 @@ class Batch:
     def __init__(self, writer: Writer, items: Iterable[Operation]) -> None:
         if hasattr(self, "_Batch__used"):
             raise WriteError("invalid", "not_sent")
-        self.__steps, self.__ids = _plan(writer, items)
-        self.__writer = writer
+        self.__steps, self.__ids, self.__writer = _plan(writer, items)
         self.__used = False
 
     def __copy__(self) -> Self:

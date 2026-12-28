@@ -3,25 +3,28 @@
 import contextlib
 from collections.abc import Callable, Mapping, Sequence
 from types import TracebackType
-from typing import Any, Literal
+from typing import Any
 from uuid import UUID
 
 from notion_core import (
+    _block_receipts,
     _checks,
     _failures,
     _provisioning,
     _reader,
     _requests,
-    _responses,
-    _schema_updates,
+    _resource_receipts,
+    _upload_receipts,
     _uploads,
+    _write_requests,
 )
 from notion_core import _write_payloads as _payloads
-from notion_core._errors import Kind, ReadError
+from notion_core._errors import ReadError
 from notion_core._requests import RequestCounters
+from notion_core._structure_writes import StructureWrites
+from notion_core._write_errors import WriteError, _Outcome, write_failure
 from notion_core.media import UploadReference
 from notion_core.pacing import SharedPacer
-from notion_core.schema import Schema as _Schema
 
 __all__ = [
     "Session",
@@ -36,155 +39,8 @@ __all__ = [
 # such as a file opened in binary mode.
 UploadStream = _uploads.Stream
 
-_Outcome = Literal["not_sent", "rejected", "unknown"]
 
-
-class WriteError(Exception):
-    """Check outcome before kind: an unknown write may have succeeded."""
-
-    def __init__(
-        self,
-        kind: Kind | Literal["cleanup"],
-        outcome: _Outcome,
-        *,
-        status: int | None = None,
-        code: str | None = None,
-        retry_after: float | None = None,
-    ) -> None:
-        super().__init__(kind, outcome)
-        self.kind = kind
-        self.outcome = outcome
-        self.status = status
-        self.code = code
-        self.retry_after = retry_after
-        self.stage: str | None = None
-        self.upload_id: str | None = None
-        self.part_number: int | None = None
-
-    def __str__(self) -> str:
-        if self.kind == "cleanup":
-            return "Closing the writer failed. Do not repeat prior writes."
-        return f"Notion write: {self.outcome} ({self.kind})."
-
-
-def _failure(error: ReadError) -> WriteError:
-    # The single-attempt classifier has already dropped provider text and
-    # unrecognised codes. Even a rate limit on a 5xx cannot prove rejection.
-    status = error.status
-    rejected = status is not None and 400 <= status < 500 and status != 408
-    kind = error.kind
-    if error.code == "rate_limited" and kind != "blocked":
-        kind = "limited"
-    failure = WriteError(
-        kind,
-        "rejected" if rejected else "unknown",
-        status=status,
-        code=error.code,
-        retry_after=error.retry_after,
-    )
-    # Only this package's own notes, such as an unrecorded shared cooldown.
-    for note in getattr(error, "__notes__", ()):
-        failure.add_note(note)
-    return failure
-
-
-def _parent(parent: Mapping[str, str], token: str) -> dict[str, str]:
-    if not isinstance(parent, Mapping):
-        raise ValueError
-    ((raw_key, uid),) = parent.items()
-    supported = ("page_id", "data_source_id")
-    key = _payloads._bounded_string(raw_key, max(map(len, supported)))
-    if key not in supported:
-        raise ValueError
-    return {key: _checks.object_id(uid, key, token)}
-
-
-def _properties(properties: Mapping[str, Any]) -> dict[str, Any]:
-    if not isinstance(properties, Mapping):
-        raise ValueError
-    snapshot: dict[str, Any] = _payloads._snapshot(properties)
-    return snapshot
-
-
-def _attachments(body: dict[str, Any], token: str) -> set[str]:
-    """Collect reconciliation IDs from detached native blocks and files entries."""
-    ids: dict[UUID, str] = {}
-
-    def remember(data: dict[str, Any]) -> None:
-        uid = _checks.object_id(data["file_upload"]["id"], "upload_id", token)
-        ids.setdefault(UUID(uid), uid)
-
-    def collect(items: list[dict[str, Any]]) -> None:
-        for item in items:
-            data = item[item["type"]]
-            if "file_upload" in data:
-                remember(data)
-            if "children" in data:
-                collect(data["children"])
-
-    collect(body.get("children", []))
-    for prop in body.get("properties", {}).values():
-        files = prop.get("files")
-        if isinstance(files, list):
-            for entry in files:
-                if isinstance(entry, dict) and entry.get("type") == "file_upload":
-                    remember(entry)
-    return set(ids.values())
-
-
-def _page(
-    result: object,
-    target: dict[str, str] | str,
-    token: str,
-    *,
-    terminal: bool = False,
-) -> dict[str, Any]:
-    page = _responses.single(result, "page")
-    if terminal:
-        _responses.check_terminal(page)
-    returned_id = _checks.object_id(page.get("id"), "id", token)
-    if isinstance(target, str):
-        if UUID(returned_id) != UUID(target):
-            raise ValueError
-        return page
-    parent = target
-    if "parent" in page:
-        actual = page["parent"]
-        (key,) = parent
-        other = "data_source_id" if key == "page_id" else "page_id"
-        if (
-            not isinstance(actual, dict)
-            or actual.get("type", key) != key
-            or other in actual
-        ):
-            raise ValueError
-        # UUID alone accepts braces, URNs and misplaced dashes.
-        returned = _checks.object_id(actual.get(key), key, token)
-        if "database_id" in actual:
-            _checks.object_id(actual["database_id"], "database_id", token)
-        if UUID(returned) != UUID(parent[key]):
-            raise ValueError
-    return page
-
-
-def _append_body(
-    target: str, items: list[dict[str, Any]], after: str | None, version: str
-) -> dict[str, Any]:
-    body: dict[str, Any] = {"children": items}
-    if after is not None:
-        if UUID(after) == UUID(target):
-            raise ValueError
-        if version == "2025-09-03":
-            body["after"] = after
-        elif version == "2026-12-01":
-            body["position"] = {"type": "after_block", "after_block": {"id": after}}
-        else:
-            raise ValueError
-    _payloads.check_size(body)
-    return body
-
-
-class Writer:
+class Writer(StructureWrites):
     """One writer session per thread. Use open_writer() to create it."""
 
     def __init__(
@@ -301,187 +157,16 @@ class Writer:
         else:
 
             def receipt(result: object) -> dict[str, Any]:
-                page = _page(result, target, session._token, terminal=True)
-                _responses.attachment(page.get("cover"), uid)
+                page = _resource_receipts.page(
+                    result, target, session._token, terminal=True
+                )
+                _upload_receipts.attachment(page.get("cover"), uid)
                 return page
 
             return self._write(
                 lambda: session._sdk.pages.update(page_id=target, cover=data),
                 receipt,
                 attachments={uid},
-            )
-        raise failure
-
-    def create_database(
-        self, *, parent_page_id: str, title: str, initial_data_source: Mapping[str, Any]
-    ) -> dict[str, Any]:
-        """Create one database with its initial source; never amend a schema."""
-        self._ensure_open()
-        session = self._session
-        try:
-            target = _checks.object_id(parent_page_id, "parent_page_id", session._token)
-            body = _provisioning.database(
-                target, title, initial_data_source, session._token
-            )
-        except Exception:
-            failure = WriteError("invalid", "not_sent")
-        else:
-            return self._write(
-                lambda: session._sdk.databases.create(**body),
-                lambda result: _responses.database_created(
-                    result, session._token, target
-                ),
-            )
-        raise failure
-
-    # Set only for a bulk schema operation. A direct call retains its usual
-    # error mapping and readback behavior.
-    _schema_guard: Callable[[dict[str, Any] | ReadError, bool], None] | None = None
-
-    def _schema_read(self, target: str, *, final: bool) -> _Schema:
-        try:
-            schema = self._session.get_schema(target)
-        except ReadError as exc:
-            if self._schema_guard is not None:
-                self._schema_guard(exc, final)
-            raise
-        if self._schema_guard is not None:
-            self._schema_guard(schema.raw, final)
-        return schema
-
-    def update_schema(
-        self,
-        data_source_id: str,
-        *,
-        expected: _Schema,
-        additions: Mapping[str, Any],
-        updates: Mapping[str, Any],
-        related: _Schema | None = None,
-    ) -> _Schema:
-        """Check a snapshot, PATCH once, and return a verified fresh snapshot."""
-        self._ensure_open()
-        session = self._session
-        try:
-            target = _checks.object_id(data_source_id, "data_source_id", session._token)
-            plan = _schema_updates.Plan(
-                target, expected, additions, updates, session._token, related
-            )
-            plan.check(self._schema_read(target, final=False), before=True)
-            if plan.related is not None:
-                plan.related.check(self._schema_read(plan.related.target, final=False))
-        except ReadError as exc:
-            failure = WriteError(exc.kind, "not_sent")
-        except Exception:
-            failure = WriteError("invalid", "not_sent")
-        else:
-
-            def receipt(result: object) -> dict[str, Any]:
-                raw = _responses.single(result, "data_source")
-                if self._schema_guard is not None:
-                    self._schema_guard(raw, False)
-                confirmed = plan.check(_Schema(raw))
-                primary = plan.readback(
-                    confirmed, self._schema_read(target, final=True)
-                )
-                if plan.related is not None:
-                    plan.related.check(
-                        self._schema_read(plan.related.target, final=True), primary
-                    )
-                return primary
-
-            return _Schema(
-                self._write(
-                    lambda: session._sdk.data_sources.update(
-                        target, properties=plan.properties
-                    ),
-                    receipt,
-                )
-            )
-        raise failure
-
-    def create_view(
-        self, *, database_id: str, data_source_id: str, raw_view: Mapping[str, Any]
-    ) -> dict[str, Any]:
-        """Create a normal view, requiring a receipt scoped to both IDs."""
-        self._ensure_open()
-        session = self._session
-        try:
-            database = _checks.object_id(database_id, "database_id", session._token)
-            source = _checks.object_id(data_source_id, "data_source_id", session._token)
-            if UUID(database) == UUID(source):
-                raise ValueError
-            body = _provisioning.view(raw_view, session._token, creating=True)
-            body.update(database_id=database, data_source_id=source)
-            _payloads.check_size(body)
-        except Exception:
-            failure = WriteError("invalid", "not_sent")
-        else:
-            return self._write(
-                lambda: session._sdk.views.create(**body),
-                lambda result: _responses.view(
-                    result,
-                    session._token,
-                    database_id=database,
-                    data_source_id=source,
-                    layout=body["type"],
-                    writing=True,
-                ),
-            )
-        raise failure
-
-    def create_linked_view(
-        self,
-        *,
-        parent_page_id: str,
-        data_source_id: str,
-        raw_view: Mapping[str, Any],
-        after_block_id: str | None = None,
-    ) -> dict[str, Any]:
-        """Create a linked database and view on a page in one POST, without reads."""
-        self._ensure_open()
-        session = self._session
-        try:
-            body, reserved = _provisioning.linked_view(
-                parent_page_id, data_source_id, raw_view, after_block_id, session._token
-            )
-        except Exception:
-            failure = WriteError("invalid", "not_sent")
-        else:
-            return self._write(
-                lambda: session._sdk.views.create(**body),
-                lambda result: _responses.view(
-                    result,
-                    session._token,
-                    data_source_id=body["data_source_id"],
-                    layout=body["type"],
-                    writing=True,
-                    reserved=reserved,
-                ),
-            )
-        raise failure
-
-    def update_view(
-        self, view_id: str, *, raw_changes: Mapping[str, Any]
-    ) -> dict[str, Any]:
-        """Patch explicit settings once, without retrieving or merging the view."""
-        self._ensure_open()
-        session = self._session
-        try:
-            target = _checks.object_id(view_id, "view_id", session._token)
-            body = _provisioning.view(raw_changes, session._token, creating=False)
-            _payloads.check_size(body)
-        except Exception:
-            failure = WriteError("invalid", "not_sent")
-        else:
-            return self._write(
-                lambda: session._sdk.views.update(target, **body),
-                lambda result: _responses.view(
-                    result,
-                    session._token,
-                    target=target,
-                    layout=body.get("configuration", {}).get("type"),
-                    writing=True,
-                ),
             )
         raise failure
 
@@ -497,10 +182,10 @@ class Writer:
         session = self._session
         self._ensure_open()
         try:
-            target = _parent(parent, session._token)
+            target = _write_requests.page_parent(parent, session._token)
             body: dict[str, Any] = {
                 "parent": target,
-                "properties": _properties(raw_properties),
+                "properties": _write_requests.page_properties(raw_properties),
             }
             if template_id is not None:
                 body["template"] = _payloads.template(
@@ -510,7 +195,7 @@ class Writer:
             elif children is not None:
                 body["children"] = _payloads.children(children)
             _payloads.check_size(body)
-            attachments = _attachments(body, session._token)
+            attachments = _write_requests.attachment_ids(body, session._token)
         except Exception:
             failure = WriteError("invalid", "not_sent")
         else:
@@ -518,7 +203,9 @@ class Writer:
             def receipt(result: object) -> dict[str, Any]:
                 require_parent = "children" in body or "template" in body
                 check_content = require_parent or bool(attachments)
-                page = _page(result, target, session._token, terminal=check_content)
+                page = _resource_receipts.page(
+                    result, target, session._token, terminal=check_content
+                )
                 if require_parent and "parent" not in page:
                     raise ValueError
                 if "template" in body:
@@ -557,10 +244,10 @@ class Writer:
         self._ensure_open()
         try:
             target = _checks.object_id(page_id, "page_id", self._session._token)
-            properties = _properties(raw_properties)
+            properties = _write_requests.page_properties(raw_properties)
             body = {"properties": properties}
             _payloads.check_size(body)
-            attachments = _attachments(body, self._session._token)
+            attachments = _write_requests.attachment_ids(body, self._session._token)
             if not properties:
                 raise ValueError
         except Exception:
@@ -571,7 +258,7 @@ class Writer:
                 lambda: session._sdk.pages.update(
                     page_id=target, properties=properties
                 ),
-                lambda result: _page(
+                lambda result: _resource_receipts.page(
                     result, target, session._token, terminal=bool(attachments)
                 ),
                 attachments=attachments,
@@ -593,14 +280,16 @@ class Writer:
             items = _payloads.children(children)
             if after is not None:
                 after = _checks.object_id(after, "after", session._token)
-            body = _append_body(target, items, after, session._settings.notion_version)
-            attachments = _attachments(body, session._token)
+            body = _write_requests.append_body(
+                target, items, after, session._settings.notion_version
+            )
+            attachments = _write_requests.attachment_ids(body, session._token)
         except Exception:
             failure = WriteError("invalid", "not_sent")
         else:
             return self._write(
                 lambda: session._sdk.blocks.children.append(target, **body),
-                lambda result: _responses.appended(
+                lambda result: _block_receipts.appended(
                     result, session._token, target, items, after
                 ),
                 attachments=attachments,
@@ -622,7 +311,7 @@ class Writer:
         else:
             return self._write(
                 lambda: session._sdk.blocks.update(target, **body),
-                lambda result: _responses.block(
+                lambda result: _block_receipts.block(
                     result, session._token, target=target, expected=kind
                 ),
             )
@@ -641,7 +330,9 @@ class Writer:
         else:
 
             def receipt(result: object) -> dict[str, Any]:
-                page = _page(result, target, session._token, terminal=True)
+                page = _resource_receipts.page(
+                    result, target, session._token, terminal=True
+                )
                 if (
                     page.get("in_trash") is not in_trash
                     or page.get("archived", in_trash) is not in_trash
@@ -687,7 +378,7 @@ class Writer:
                     refusal.kind, "not_sent", retry_after=refusal.retry_after
                 )
             elif isinstance(result, _failures.Failure):
-                failure = _failure(result.error)
+                failure = write_failure(result.error)
             else:
                 try:
                     return receipt(result)
