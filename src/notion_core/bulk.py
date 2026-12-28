@@ -4,7 +4,7 @@ import math
 import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
-from typing import Any, Literal, Self, get_args
+from typing import Any, Literal, Self, TypeAlias, get_args
 from uuid import UUID
 
 import httpx
@@ -29,6 +29,7 @@ __all__ = [
     "Create",
     "CreateLinkedView",
     "CreateView",
+    "Operation",
     "Report",
     "Result",
     "Update",
@@ -38,9 +39,18 @@ __all__ = [
     "prepare",
 ]
 
+# Any one item `prepare()` accepts.
+Operation: TypeAlias = _ops.Item
+
 
 @dataclass(frozen=True, slots=True)
 class Result:
+    """What happened to one prepared item, keyed by the caller's `key`.
+
+    Check `outcome` first: `unknown` means the write may have happened.
+    The ID fields hold what the item created or changed, when known.
+    """
+
     key: str
     outcome: Literal["in_flight", "not_sent", "success", "rejected", "unknown"]
     page_id: str | None = None
@@ -62,6 +72,8 @@ _Hook = Callable[[Result], bool]
 
 @dataclass(frozen=True, slots=True)
 class Report:
+    """The results of one run, in order, and why it stopped early, if it did."""
+
     results: tuple[Result, ...]
     stop_reason: _Stop | None
 
@@ -89,7 +101,7 @@ def _snapshot(
     return tuple(steps)
 
 
-def prepare(writer: Writer, items: Iterable[_ops.Item]) -> "Batch":
+def prepare(writer: Writer, items: Iterable[Operation]) -> "Batch":
     """Validate and detach the whole plan before permitting any request."""
     return Batch(writer, items)
 
@@ -393,7 +405,7 @@ class Batch:
 
     __slots__ = ("__ids", "__steps", "__used", "__writer")
 
-    def __init__(self, writer: Writer, items: Iterable[_ops.Item]) -> None:
+    def __init__(self, writer: Writer, items: Iterable[Operation]) -> None:
         if hasattr(self, "_Batch__used"):
             raise WriteError("invalid", "not_sent")
         self.__steps, self.__ids = _plan(writer, items)

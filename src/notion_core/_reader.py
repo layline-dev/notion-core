@@ -28,7 +28,7 @@ from notion_core import (
     _responses,
 )
 from notion_core._errors import ReadError
-from notion_core._requests import Observer, RequestCounters
+from notion_core._requests import RequestCounters, RequestObserver
 from notion_core.document import Document
 from notion_core.pacing import SharedPacer
 from notion_core.schema import Schema
@@ -629,7 +629,7 @@ def open_reader(
     max_attempts: int = 1,
     min_interval_seconds: float = 0.0,
     trust_env: bool = False,
-    on_request: Observer | None = None,
+    on_request: RequestObserver | None = None,
     request_budget: int | None = None,
     shared_pacer: SharedPacer | None = None,
 ) -> Reader:
@@ -670,7 +670,7 @@ def open_reader(
 
 
 def coordination(
-    on_request: Observer | None,
+    on_request: RequestObserver | None,
     request_budget: int | None,
     shared_pacer: SharedPacer | None,
 ) -> _requests.State:

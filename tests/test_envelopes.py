@@ -433,6 +433,64 @@ def test_terminal_conflict_rejects_whole_batch(
     assert len(notion.requests) == len(good) + 1
 
 
+@pytest.mark.parametrize("name", sorted(ENDPOINTS))
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("request_status", {"type": "incomplete"}),
+        ("request_status", {"type": "complete", "incomplete_reason": "limit"}),
+        ("has_more", True),
+        ("next_cursor", "extra"),
+        ("partial", True),
+        ("is_partial", True),
+        ("next_url", "https://next.invalid/opaque"),
+        ("next_url", ""),
+        ("next_url", False),
+        ("incomplete_reason", "limit"),
+        ("partial", 0),
+    ],
+)
+def test_an_unfinished_item_rejects_an_intermediate_batch(
+    make_reader: MakeReader, notion: FakeNotion, name: str, field: str, value: Any
+) -> None:
+    # Each item describes only itself: it must be finished on every page,
+    # not only the last, while the list itself still has more to come.
+    endpoint = ENDPOINTS[name]
+    item = endpoint.item(2) | {field: value}
+    first = listing([endpoint.item(1), item], next_cursor="c1")
+    notion.add(endpoint.method, endpoint.path, ok(first))
+    yielded, err = drain(endpoint.read(make_reader(max_attempts=3)))
+    assert yielded == [] and err is not None
+    expected = "incomplete" if value == {"type": "incomplete"} else "malformed"
+    assert err.kind == expected
+    assert len(notion.requests) == 1
+
+
+def test_a_final_list_is_checked_before_its_items(
+    make_reader: MakeReader, notion: FakeNotion
+) -> None:
+    # Both are wrong; the list's own metadata decides the error kind.
+    item = page(1) | {"request_status": {"type": "incomplete"}}
+    final = listing([item], partial=True)
+    notion.add(ENDPOINTS["query"].method, ENDPOINTS["query"].path, ok(final))
+    _, err = drain(ENDPOINTS["query"].read(make_reader()))
+    assert err is not None and err.kind == "malformed"
+
+
+def test_a_final_descriptor_is_checked_before_its_items(
+    make_reader: MakeReader, notion: FakeNotion
+) -> None:
+    endpoint = ENDPOINTS["property"]
+    final = listing([property_item(1) | {"partial": True}])
+    final.update(
+        type="property_item",
+        property_item={"type": "relation", "request_status": {"type": "incomplete"}},
+    )
+    notion.add(endpoint.method, endpoint.path, ok(final))
+    _, err = drain(endpoint.read(make_reader()))
+    assert err is not None and err.kind == "incomplete"
+
+
 @pytest.mark.parametrize("version", ["2025-09-03", "2026-12-01"])
 @pytest.mark.parametrize("name", ["query", "property"])
 @pytest.mark.parametrize("omit_cursor", [False, True])

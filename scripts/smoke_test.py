@@ -61,6 +61,7 @@ assert sorted(bulk.__all__) == [
     "Create",
     "CreateLinkedView",
     "CreateView",
+    "Operation",
     "Report",
     "Result",
     "Update",
@@ -70,7 +71,9 @@ assert sorted(bulk.__all__) == [
     "prepare",
 ]
 for name in bulk.__all__:
-    assert callable(getattr(bulk, name))
+    exported = getattr(bulk, name)
+    # Operation is the union of the item types, not a class to call.
+    assert name == "Operation" or callable(exported), name
 for method in (notion_core.Reader.get_page, notion_core.Reader.query_pages):
     selector = inspect.signature(method).parameters["filter_properties"]
     assert selector.kind is inspect.Parameter.KEYWORD_ONLY and selector.default is None

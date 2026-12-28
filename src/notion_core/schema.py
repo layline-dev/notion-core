@@ -8,6 +8,8 @@ from uuid import UUID
 from notion_core import _checks, _responses
 from notion_core._errors import ReadError
 
+__all__ = ["Change", "Property", "Schema"]
+
 _SHORT = {"url": 2000, "email": 200, "phone_number": 200}
 _CHOICE = ("select", "multi_select", "status")
 _READ_ONLY = {
@@ -210,6 +212,11 @@ class Schema:
 
 @dataclass(frozen=True)
 class Change:
+    """One difference from `Schema.diff()`: its `kind` and the definitions.
+
+    `before` is None for an added property, `after` for a removed one.
+    """
+
     kind: str
     before: Property | None
     after: Property | None

@@ -7,7 +7,7 @@ with `_` are internal and may change in any release.
 
 from notion_core._errors import ReadError
 from notion_core._reader import Reader, open_reader
-from notion_core._requests import RequestCounters, RequestEvent
+from notion_core._requests import RequestCounters, RequestEvent, RequestObserver
 from notion_core.document import Document
 from notion_core.schema import Schema
 
@@ -17,6 +17,7 @@ __all__ = [
     "Reader",
     "RequestCounters",
     "RequestEvent",
+    "RequestObserver",
     "Schema",
     "__version__",
     "open_reader",

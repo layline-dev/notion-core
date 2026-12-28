@@ -23,7 +23,18 @@ from notion_core.media import UploadReference
 from notion_core.pacing import SharedPacer
 from notion_core.schema import Schema as _Schema
 
-__all__ = ["Session", "WriteError", "Writer", "open_session", "open_writer"]
+__all__ = [
+    "Session",
+    "UploadStream",
+    "WriteError",
+    "Writer",
+    "open_session",
+    "open_writer",
+]
+
+# What `Writer.upload_file` reads from: any object with `read(n) -> bytes`,
+# such as a file opened in binary mode.
+UploadStream = _uploads.Stream
 
 _Outcome = Literal["not_sent", "rejected", "unknown"]
 
@@ -183,7 +194,7 @@ class Writer:
         notion_version: str = "2025-09-03",
         timeout_seconds: float = 30.0,
         min_interval_seconds: float = 0.0,
-        on_request: _requests.Observer | None = None,
+        on_request: _requests.RequestObserver | None = None,
         request_budget: int | None = None,
         shared_pacer: SharedPacer | None = None,
     ) -> None:
@@ -249,7 +260,7 @@ class Writer:
 
     def upload_file(
         self,
-        stream: _uploads.Stream,
+        stream: UploadStream,
         *,
         filename: str,
         content_type: str,
@@ -695,7 +706,7 @@ def open_writer(
     notion_version: str = "2025-09-03",
     timeout_seconds: float = 30.0,
     min_interval_seconds: float = 0.0,
-    on_request: _requests.Observer | None = None,
+    on_request: _requests.RequestObserver | None = None,
     request_budget: int | None = None,
     shared_pacer: SharedPacer | None = None,
 ) -> Writer:
@@ -770,7 +781,7 @@ def open_session(
     timeout_seconds: float = 30.0,
     max_attempts: int = 1,
     min_interval_seconds: float = 0.0,
-    on_request: _requests.Observer | None = None,
+    on_request: _requests.RequestObserver | None = None,
     request_budget: int | None = None,
     shared_pacer: SharedPacer | None = None,
 ) -> Session:

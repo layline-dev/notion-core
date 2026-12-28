@@ -331,7 +331,7 @@ def _reverse_name(definition: _Data, target: str, token: str) -> str:
     _fields(rel, {"type", "data_source_id", "dual_property"})
     dest = _checks.object_id(rel["data_source_id"], "data_source_id", token)
     if UUID(dest) != UUID(target) or rel["type"] != "dual_property":
-        raise ValueError("Expected a dual relation to the reviewed source")
+        raise ValueError("Expected a dual relation to the related source")
     dual = _fields(rel["dual_property"], {"synced_property_name"})
     return _label(dual["synced_property_name"])
 

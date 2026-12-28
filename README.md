@@ -35,8 +35,9 @@ keeps raw, unprojected reads. The default `Notion-Version` is still `2025-09-03`
 Two completeness checks can now reject data that 0.2.0 accepted:
 
 - Even without property selection, `query_pages()`, `iter_block_children()`
-  and paginated `iter_property_items()` check the final batch, its items and
-  any property descriptor before yielding that batch. Contradictory pagination
+  and paginated `iter_property_items()` check every returned item of every
+  batch, and the final batch and any property descriptor, before yielding
+  that batch. Contradictory pagination
   or partial flags raise `ReadError` with kind `malformed`; an explicit
   `request_status.type` of `incomplete` raises `ReadError` with kind `incomplete`.
   Exhaust the iterator before acting on earlier results.
@@ -51,6 +52,14 @@ with `open_writer` from `notion_core.writes`. If a write's outcome is
 `unknown`, verify the remote state rather than replaying the request.
 
 ## Quick start
+
+You need a Notion integration token and access to the pages you read.
+Create an internal integration in Notion's
+[integration settings](https://www.notion.so/profile/integrations), keep its
+secret out of your code (an environment variable is used below), and share
+each page or database with the integration from its `...` menu under
+Connections. Without that share, Notion answers 404 and the reader raises
+`ReadError` with kind `missing`, the same as for an ID that does not exist.
 
 ```python
 import os
@@ -390,8 +399,19 @@ Catch `WriteError` from `notion_core.writes` and check `outcome` first:
   result conflicts or is incomplete. Never automatically replay a write,
   including after a `cleanup` failure.
 
-`status` and `code` carry the HTTP status and a documented error code when
-available, otherwise `None`. Errors omit provider messages and property data.
+`WriteError` attributes:
+
+| Attribute | Value |
+|---|---|
+| `outcome` | `not_sent`, `rejected` or `unknown`; check it first |
+| `kind` | As for reads, plus `cleanup` for a failure while closing the writer |
+| `status`, `code` | HTTP status and documented error code, or `None` |
+| `retry_after` | Seconds Notion asked to wait, or `None` |
+| `stage` | For uploads and attachments: `validate`, `read`, `create`, `send`, `complete` or `attach`; otherwise `None` |
+| `upload_id`, `part_number` | For uploads, when known, otherwise `None` |
+
+`str(error)` is a short fixed sentence. Errors omit provider messages and
+property data, so branch on the attributes, never on the text.
 
 ## Handling read errors
 
@@ -458,8 +478,8 @@ advancing one raises `ReadError` (`closed`). Use one reader per thread.
 | `max_attempts` | `1` | Attempts per request, counting the first. Only `limited` and `transient` are retried; a `Retry-After` over 30 seconds is not waited for, and the error carries it |
 | `min_interval_seconds` | `0` | Least time between two requests on this reader, retries included |
 | `trust_env` | `False` | Let httpx read proxy and certificate settings from the environment |
-| `on_request` | `None` | Called with a `RequestEvent` after each HTTP attempt |
-| `request_budget` | `None` | The most HTTP attempts this session may send |
+| `on_request` | `None` | Called with a `RequestEvent` after each attempt |
+| `request_budget` | `None` | The most attempts this session may make |
 | `shared_pacer` | `None` | A `SharedPacer` that paces this session together with other processes |
 
 `open_writer()` takes `on_request`, `request_budget` and `shared_pacer` too.
@@ -467,7 +487,8 @@ Without them, nothing changes.
 
 ## Watching, limiting and sharing requests
 
-Each HTTP attempt can be reported, and every session counts its attempts:
+Each attempt (one SDK call, normally one HTTP request) can be reported, and
+every session counts its attempts:
 
 ```python
 from notion_core import open_reader
@@ -518,7 +539,9 @@ the others' later turns. Only grants are spaced: a granted request is sent
 without a further check, so a process delayed between its grant and its
 send can send close to another, and a request already granted when another
 process records a cooldown is still sent. Processes running as
-different OS users cannot share pacing. See the
+different OS users cannot share pacing, by design, and shared pacing needs
+POSIX file permissions: on Windows, `SharedPacer` raises
+`NotImplementedError`. See the
 [reference](https://github.com/layline-dev/notion-core/blob/main/docs/reference.md#request-events-counters-and-budget)
 for the details.
 
@@ -543,21 +566,27 @@ Python 3.11 to 3.14, notion-client 3.1 and later 3.x, httpx 0.28.1 and later
 0.x. The public API includes:
 
 - `open_reader`, `Reader` (as a type), `ReadError`, `Schema`, `Document`,
-  `RequestEvent`, `RequestCounters` and `__version__` at the package root;
+  `RequestEvent`, `RequestCounters`, `RequestObserver` and `__version__` at
+  the package root;
 - `Block` and `DocumentIssue` in `notion_core.document`;
+- `Property` and `Change` in `notion_core.schema`;
 - `validate`, `encode`, `decode` and `DateRange` in `notion_core.values`;
-- `text`, `paragraph`, `heading`, `bulleted_item`, `numbered_item`, `to_do`,
-  `quote` and `divider` in `notion_core.blocks`;
+- `Content`, `text`, `paragraph`, `heading`, `bulleted_item`, `numbered_item`,
+  `to_do`, `quote` and `divider` in `notion_core.blocks`;
 - `UploadReference`, `image_block`, `file_block`, `files_entry` and `page_cover`
   in `notion_core.media`;
-- `open_writer`, `Writer` (as a type), `WriteError`, `open_session` and
-  `Session` (as a type) in `notion_core.writes`;
+- `open_writer`, `Writer` (as a type), `WriteError`, `open_session`,
+  `Session` (as a type) and `UploadStream` in `notion_core.writes`;
 - `SharedPacer` in `notion_core.pacing`;
-- `prepare`, `Batch`, `Result`, `Report`, `Create`, `Update`, `AppendChildren`,
-  `UpdateBlock`, `UpdateSchema`, `CreateView`, `CreateLinkedView` and `UpdateView`
-  in `notion_core.bulk`.
+- `prepare`, `Batch`, `Result`, `Report`, `Operation`, `Create`, `Update`,
+  `AppendChildren`, `UpdateBlock`, `UpdateSchema`, `CreateView`,
+  `CreateLinkedView` and `UpdateView` in `notion_core.bulk`.
 
-Modules starting with `_` are internal. Before 1.0 a minor
+Each public module lists these names in `__all__`. Build readers, writers
+and sessions with the `open_*` functions, not their constructors. JSON in
+and out stays `dict[str, Any]`: the package checks the shapes it relies
+on, but does not type every Notion field. Modules starting with `_` are
+internal. Before 1.0 a minor
 release may change it, with a `DeprecationWarning` for one minor release
 where possible
 ([changelog](https://github.com/layline-dev/notion-core/blob/main/CHANGELOG.md)).
