@@ -13,7 +13,9 @@ All notable changes to this project are recorded here. The format follows
 - Optional `notion_core.bulk` prepares up to 100 independent page, block,
   schema and view operations offline. It runs them once with caller-owned
   checkpoints, reports resource IDs and stops on backpressure, including
-  between the requests of a verified schema update.
+  between the requests of a verified schema update. A batch spaces its
+  requests at least a third of a second apart, whatever the writer's own
+  `min_interval_seconds`.
 - `Reader.query_pages()` and `Reader.get_page()` accept `filter_properties`
   to request and check specific page properties by exact name or ID.
 - `Writer.update_schema()` checks a snapshot before one targeted PATCH for

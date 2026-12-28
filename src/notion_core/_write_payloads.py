@@ -8,6 +8,7 @@ from uuid import UUID
 import httpx
 
 from notion_core import _checks
+from notion_core._styles import COLORS, FLAGS
 
 Content = str | Sequence[Mapping[str, Any]]
 _HEADINGS = {"heading_1", "heading_2", "heading_3"}
@@ -18,20 +19,7 @@ _TEXT = _HEADINGS | {
     "numbered_list_item",
     "to_do",
 }
-_FLAGS = {"bold", "italic", "strikethrough", "underline", "code"}
-_COLORS = {
-    "gray",
-    "brown",
-    "orange",
-    "yellow",
-    "green",
-    "blue",
-    "purple",
-    "pink",
-    "red",
-}
-_COLORS |= {c + "_background" for c in _COLORS} | {"default"}
-_MAX_COLOR_LENGTH = max(map(len, _COLORS))
+_MAX_COLOR_LENGTH = max(map(len, COLORS))
 
 
 def check_size(body: dict[str, Any]) -> None:
@@ -59,7 +47,7 @@ def _string(value: object) -> str:
 
 def _color(value: object) -> str:
     color = _bounded_string(value, _MAX_COLOR_LENGTH)
-    if color not in _COLORS:
+    if color not in COLORS:
         raise ValueError
     return color
 
@@ -93,8 +81,8 @@ def span(raw: Mapping[str, Any]) -> dict[str, Any]:
         text["link"] = {"url": url}
     result: dict[str, Any] = {"type": "text", "text": text}
     if "annotations" in fields:
-        annotations = _fields(fields["annotations"], _FLAGS | {"color"})
-        flags = _FLAGS.intersection(annotations)
+        annotations = _fields(fields["annotations"], FLAGS | {"color"})
+        flags = FLAGS.intersection(annotations)
         if any(type(annotations[k]) is not bool for k in flags):
             raise ValueError
         if "color" in annotations:

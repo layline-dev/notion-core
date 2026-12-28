@@ -8,7 +8,7 @@ from datetime import UTC
 import httpx
 import pytest
 
-from notion_core import ReadError, _reader
+from notion_core import ReadError, _reader, _sending
 from tests.conftest import MakeReader
 from tests.fake_notion import (
     BLOCK_ID,
@@ -272,7 +272,7 @@ def test_the_backoff_cap_doubles_to_30_seconds_and_never_overflows(
     attempt: int, cap: float
 ) -> None:
     # 2.0 ** 1099 would overflow a float; the exponent is capped first.
-    assert _reader.backoff_cap(attempt) == cap
+    assert _sending.backoff_cap(attempt) == cap
 
 
 def test_retry_after_is_reported_on_the_error(

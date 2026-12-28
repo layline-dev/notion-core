@@ -1,12 +1,12 @@
-"""The reader: one SDK client, one httpx client, retries and pacing.
+"""The reader: one SDK client, one httpx client, and the reads it offers.
 
-Retries belong to the reader alone. The SDK's own retries are turned off, so
-one attempt here is exactly one HTTP request.
+Every request goes through the loop in `_sending`, which owns retries and
+pacing. The SDK's own retries are turned off, so one attempt there is one
+SDK call, normally one HTTP request.
 """
 
 import contextlib
 import logging
-import math
 import random
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -20,15 +20,18 @@ import httpx
 from notion_client import Client
 
 from notion_core import (
+    _block_receipts,
     _checks,
     _document,
-    _failures,
     _projection,
     _requests,
+    _resource_receipts,
     _responses,
+    _upload_receipts,
 )
 from notion_core._errors import ReadError
 from notion_core._requests import RequestCounters, RequestObserver
+from notion_core._sending import Sender
 from notion_core.document import Document
 from notion_core.pacing import SharedPacer
 from notion_core.schema import Schema
@@ -37,12 +40,6 @@ logger = logging.getLogger("notion_core")
 
 # Every request goes here. There is deliberately no way to change it.
 _ORIGIN = "https://api.notion.com"
-
-_RETRYABLE = frozenset({"limited", "transient"})
-
-# The longest wait between attempts, from Retry-After or backoff. A longer
-# Retry-After is not waited for: the error is raised with `retry_after`.
-_MAX_WAIT_SECONDS = 30.0
 
 
 @dataclass(frozen=True)
@@ -79,15 +76,6 @@ class Settings:
         return max(1, round(self.timeout_seconds * 1000))
 
 
-def backoff_cap(attempt: int) -> float:
-    """The longest backoff after failed attempt `attempt`: 1, 2, 4, 8, 16, 30.
-
-    The exponent is capped before the power is taken, so a long run of
-    attempts cannot overflow a float.
-    """
-    return min(_MAX_WAIT_SECONDS, 2.0 ** min(attempt - 1, 5))
-
-
 def _discarding_logger() -> logging.Logger:
     # The SDK logs request URLs, Notion's error messages and failed response
     # bodies, and sets the level of whatever logger it is given. It gets a
@@ -106,7 +94,7 @@ def _setup_failed(name: str) -> ReadError:
 _Batch = tuple[dict[str, Any], list[dict[str, Any]]]
 
 
-class Reader:
+class Reader(Sender):
     """A read session against the Notion API. Create one with `open_reader()`.
 
     Pacing and retries are shared by every call made through it. Use it as a
@@ -178,11 +166,21 @@ class Reader:
     def _closed(self) -> bool:
         return self._state.closed
 
-    def _sibling(self, *, max_attempts: int) -> "Reader":
-        """Another view of this session: same connection, pacing and counters."""
+    def _sibling(
+        self, *, max_attempts: int, min_interval_seconds: float | None = None
+    ) -> "Reader":
+        """Another view of this session: same connection, pacing and counters.
+
+        Given `min_interval_seconds`, the view waits at least that long
+        between requests; the shared state keeps the time of the last one.
+        """
         view = object.__new__(Reader)
         view._token = self._token
         view._settings = replace(self._settings, max_attempts=max_attempts)
+        if min_interval_seconds is not None:
+            view._settings = replace(
+                view._settings, min_interval_seconds=min_interval_seconds
+            )
         view._runtime = self._runtime
         view._state = self._state
         view._on_rate_limit = None
@@ -302,7 +300,7 @@ class Reader:
         cursor: str | None = None
         while True:
             result = self._send(partial(fetch, **scope, **_cursor(cursor)))
-            batch, items, cursor = _responses.inventory(
+            batch, items, cursor = _resource_receipts.inventory(
                 result, self._token, seen, **scope
             )
             yield batch, items
@@ -314,7 +312,7 @@ class Reader:
         self._ensure_open()
         target = _checks.object_id(view_id, "view_id", self._token)
         result = self._send(partial(self._sdk.views.retrieve, target))
-        return _responses.view(result, self._token, target=target)
+        return _resource_receipts.view(result, self._token, target=target)
 
     def get_page(
         self, page_id: str, *, filter_properties: Sequence[str] | None = None
@@ -335,14 +333,14 @@ class Reader:
         self._ensure_open()
         target = _checks.object_id(upload_id, "upload_id", self._token)
         response = self._send(partial(self._sdk.file_uploads.retrieve, target))
-        return _responses.file_upload(response, self._token, target)
+        return _upload_receipts.file_upload(response, self._token, target)
 
     def get_block(self, block_id: str) -> dict[str, Any]:
         """Retrieve a single raw block, checking its identity and type envelope."""
         self._ensure_open()
         target = _checks.object_id(block_id, "block_id", self._token)
         response = self._send(partial(self._sdk.blocks.retrieve, target))
-        return _responses.block(response, self._token, target=target)
+        return _block_receipts.block(response, self._token, target=target)
 
     def get_document(
         self,
@@ -481,140 +479,6 @@ class Reader:
             yield cast(dict[str, Any], response), items
             if cursor is None:
                 return
-
-    def _send(self, call: Callable[[], object]) -> object:
-        """Send one read, retrying what can be retried."""
-        attempt = 1
-        while True:
-            self._ensure_open()
-            self._prepare()
-            outcome = self._attempt(call, attempt)
-            if not isinstance(outcome, _failures.Failure):
-                return outcome
-            error, wait = outcome
-            if error.kind not in _RETRYABLE or attempt >= self._settings.max_attempts:
-                raise error
-            if wait is None:
-                delay = backoff_cap(attempt) * self._runtime.random()
-            elif wait <= _MAX_WAIT_SECONDS:
-                delay = wait
-            else:
-                raise error
-            if not self._state.has_budget():
-                # Nothing more would be sent, so nothing more is waited for.
-                self._state.refused += 1
-                error.add_note("Not retried: the request budget is used up.")
-                raise error
-            logger.info(
-                "Notion read failed (%s, %s), attempt %d of %d; retry backoff %.2f s.",
-                error.kind,
-                f"status {error.status}" if error.status else "no status",
-                attempt,
-                self._settings.max_attempts,
-                delay,
-            )
-            self._wait(delay)
-            attempt += 1
-
-    def _prepare(self) -> None:
-        """Everything before an attempt: budget, session and shared pacing.
-
-        Raises `ReadError` if the attempt may not be sent. Nothing has been
-        sent then, for a read or a write.
-        """
-        refusal = self._state.refusal()
-        if refusal is not None:
-            raise refusal
-        self._pace()
-        pacer = self._state.pacer
-        if pacer is not None:
-            try:
-                pacer._acquire(self._runtime.monotonic, self._wait, self._waited)
-            except ReadError:
-                self._state.refused += 1
-                raise
-
-    def _attempt(self, call: Callable[[], object], attempt: int = 1) -> object:
-        # A failure is returned, not raised, and classified only after the
-        # handler has ended. Nothing raised from here on can carry the SDK or
-        # httpx error as its context: those hold Notion's message text and
-        # the request. The caller raises the ReadError, also outside.
-        state = self._state
-        state.started()
-        begun = self._observed_start()
-        failed: Exception | None = None
-        result: object = None
-        try:
-            result = call()
-        except Exception as error:
-            failed = error
-        finally:
-            ended = self._runtime.monotonic()
-            state.last_request = ended
-        duration = 0.0 if begun is None else ended - begun
-        if failed is None:
-            # Signal bulk before read or write validation can reject the receipt.
-            limited = _requests.is_limited(None, result)
-            if limited and self._on_rate_limit is not None:
-                self._on_rate_limit()
-            state.ended(attempt, duration, None, limited=limited)
-            return result
-        failure = self._classify(failed)
-        failure = self._share_cooldown(failure)
-        state.ended(
-            attempt,
-            duration,
-            failure.error,
-            limited=_requests.is_limited(failure.error, None),
-        )
-        return failure
-
-    def _observed_start(self) -> float | None:
-        # Read only for an observer, and never allowed to stop the request:
-        # without one, the clock is consulted exactly as before.
-        if self._state.observer is None:
-            return None
-        try:
-            return self._runtime.monotonic()
-        except Exception:
-            return None
-
-    def _share_cooldown(self, failure: _failures.Failure) -> _failures.Failure:
-        pacer = self._state.pacer
-        if pacer is None or failure.error.kind != "limited" or failure.wait is None:
-            return failure
-        if pacer._defer(failure.wait, self._runtime.monotonic, self._waited):
-            return failure
-        # The other sessions cannot see this cooldown: do not retry into it.
-        failure.error.add_note("The shared cooldown could not be recorded.")
-        return _failures.Failure(failure.error, math.inf)
-
-    def _classify(self, error: Exception) -> _failures.Failure:
-        # A bug or an odd answer while classifying becomes a fatal ReadError
-        # naming only the type, built outside the handler.
-        problem: str | None = None
-        try:
-            return _failures.classify(error, self._runtime.now, self._token)
-        except Exception as unexpected:
-            problem = type(unexpected).__name__
-        message = f"Classifying a failed Notion read failed ({problem})."
-        return _failures.Failure(ReadError("fatal", message), None)
-
-    def _pace(self) -> None:
-        interval = self._settings.min_interval_seconds
-        last = self._state.last_request
-        if interval and last is not None:
-            wait = interval - (self._runtime.monotonic() - last)
-            if wait > 0:
-                self._wait(wait)
-
-    def _wait(self, seconds: float) -> None:
-        self._runtime.sleep(seconds)
-        self._waited(seconds)
-
-    def _waited(self, seconds: float) -> None:
-        # Sleeps, and the time shared pacing waited for its state's lock.
-        self._state.waited += seconds
 
 
 def _cursor(cursor: str | None) -> dict[str, str]:

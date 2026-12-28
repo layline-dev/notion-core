@@ -156,9 +156,58 @@ def test_noncallable_hook(writer, notion, name):
     assert not events and not notion.requests
 
 
+def test_a_default_writer_is_paced_by_the_batch(writer, notion, clock):
+    notion.add("POST", "/v1/pages", ok(RECEIPT), ok(page(2) | {"parent": PARENT}))
+    with open_writer(token=TOKEN) as fast:
+        batch = prepare(fast, [CREATE, NEXT])
+        assert not notion.requests
+        report = batch.run(checkpoint=ack)
+        assert [r.outcome for r in report.results] == ["success", "success"]
+        # Only the batch is paced: the writer itself keeps no interval.
+        assert fast._session._settings.min_interval_seconds == 0.0
+    assert clock.sleeps == [pytest.approx(1 / 3)]
+
+
+def test_a_paced_batch_shares_the_writer_session(writer, notion, clock):
+    events = []
+    notion.add("PATCH", f"/v1/pages/{PAGE_ID}", ok({"object": "page", "id": PAGE_ID}))
+    notion.add("POST", "/v1/pages", ok(RECEIPT), ok(page(2) | {"parent": PARENT}))
+    with open_writer(token=TOKEN, on_request=events.append, request_budget=2) as fast:
+        # A direct write first: the batch waits a third of a second after it.
+        fast.update_page_properties(PAGE_ID, raw_properties=PROPS)
+        report = prepare(fast, [CREATE, NEXT]).run(checkpoint=ack)
+        assert [r.outcome for r in report.results] == ["success", "not_sent"]
+        assert report.results[1].kind == "fatal"
+        # Counters, events and the budget are the writer's own.
+        assert fast.counters.attempts == 2
+        assert fast.counters.refused == 1
+        assert len(events) == 2
+    assert clock.sleeps == [pytest.approx(1 / 3)]
+
+
+def test_a_closed_writer_stops_its_paced_batch(notion, clock, monkeypatch):
+    runtime = clock.runtime(httpx.MockTransport(notion.handler))
+    monkeypatch.setattr(_reader, "_runtime", lambda: runtime)
+    with open_writer(token=TOKEN) as fast:
+        batch = prepare(fast, [CREATE])
+    report = batch.run(checkpoint=ack)
+    assert (report.results[0].outcome, report.results[0].kind) == (
+        "not_sent",
+        "closed",
+    )
+    assert not notion.requests
+
+
+def test_a_longer_writer_interval_is_kept(notion, clock, monkeypatch):
+    runtime = clock.runtime(httpx.MockTransport(notion.handler))
+    monkeypatch.setattr(_reader, "_runtime", lambda: runtime)
+    notion.add("POST", "/v1/pages", ok(RECEIPT), ok(page(2) | {"parent": PARENT}))
+    with open_writer(token=TOKEN, min_interval_seconds=2.0) as slow:
+        prepare(slow, [CREATE, NEXT]).run(checkpoint=ack)
+    assert clock.sleeps == [2.0]
+
+
 def test_limits_and_lifecycle(writer, notion):
-    with open_writer(token=TOKEN) as fast, pytest.raises(WriteError):
-        prepare(fast, [CREATE])
     batch = prepare(writer, (Create(str(i), PARENT, PROPS) for i in range(100)))
     writer.close()
     with pytest.raises(WriteError):

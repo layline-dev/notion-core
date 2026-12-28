@@ -12,21 +12,22 @@ Notion's JSON as plain dicts. Schema inspection and conversion are opt-in.
 A separate writer creates pages and databases, creates and updates views,
 updates properties, appends and edits native blocks, uploads and attaches
 files, and trashes or restores pages without retries.
-Use notion-client directly for other writes, async, or endpoints this
-library does not cover.
 
-## Install or upgrade from 0.2.0
+Use notion-client directly when you need async calls, your own HTTP client
+or transport, a base URL other than `api.notion.com`, writes or endpoints
+this library does not cover, or schema and view changes outside the
+supported subsets described below. The two can share a token.
 
-```console
-python -m pip install --upgrade notion-core==0.3.0
-```
-
-To install offline with dependencies already installed, run this from the
-wheel directory:
+## Install
 
 ```console
-python -m pip install --no-index --upgrade ./notion_core-0.3.0-py3-none-any.whl
+python -m pip install notion-core
 ```
+
+Python 3.11 or later. The only runtime dependencies are notion-client and
+httpx.
+
+### Upgrading from 0.2.0
 
 Existing calls still work. `Reader.get_page()` and `Reader.query_pages()`
 add the optional keyword-only argument `filter_properties=None`. Omitting it
@@ -71,7 +72,19 @@ with open_reader(token=os.environ["NOTION_TOKEN"]) as reader:
     print(page["id"])
 ```
 
+By default a reader makes one attempt per request, does not pace, and
+ignores proxy and certificate settings in the environment, so the token can
+only go to Notion. For a long-running job, set `max_attempts` and
+`min_interval_seconds` as in [Querying a database](#querying-a-database);
+behind a proxy, pass `trust_env=True`.
+
 ## Reading one page with its body
+
+`get_document()` is a strict, bounded snapshot of a page and its blocks: it
+refuses content it cannot represent completely, and stops at depth, block
+and request limits (see the reference). For the raw page or one level of
+children, `get_page()` and `iter_block_children()` are cheaper and check
+less.
 
 ```python
 from notion_core import open_reader
@@ -134,9 +147,11 @@ about three requests a second.
 To request fewer properties, use `reader.query_pages(data_source_id,
 filter=done, filter_properties=["Name", "Status"])` or
 `reader.get_page(page_id, filter_properties=["Name"])`. Pass 1–100 exact
-names or raw IDs. This opts into strict checks without a schema lookup or
-extra page requests. Pages stay raw; missing, ambiguous or truncated
-selections fail rather than becoming blank. For an incomplete relation,
+names or raw IDs. Selection is also a completeness check, not only a
+smaller response: it needs no schema lookup or extra page requests, but
+missing, ambiguous or truncated selections fail rather than becoming blank,
+including a relation that does not say it is complete. Pages stay raw. For
+an incomplete relation,
 requery without that property and explicitly read it with
 `iter_property_items(page_id, property_id)`. Omit `filter_properties` or
 pass `None` for the usual behavior.
@@ -188,6 +203,15 @@ with open_writer(token=token) as writer:
 The writer checks for drift, sends one PATCH and verifies a fresh readback.
 This is not atomic. Reconcile an unknown outcome before planning another change.
 
+`update_schema()` makes only the changes it can verify: adding rich text,
+plain number, select and formula properties, reciprocal relations and sum
+rollups, renaming or describing rich text properties, and editing Status
+options.
+For anything else, such as deleting or retyping a property or editing select
+options, use notion-client's `data_sources.update`. The
+[reference](https://github.com/layline-dev/notion-core/blob/main/docs/reference.md#targeted-schema-updates)
+lists the exact shapes.
+
 To show an existing source on another page, `Writer.create_linked_view()`
 creates a new linked database and view in one request. It appends by default
 or places the database after `after_block_id`. See [linked views](https://github.com/layline-dev/notion-core/blob/main/docs/reference.md#linked-views)
@@ -195,7 +219,9 @@ for the checks and journal needed to reconcile an uncertain write.
 
 Check the source's parent, view parent and source, and property IDs before
 writing. Reuse a matching initial table rather than creating a duplicate.
-Renaming a view needs no configuration. If you supply one, boards require
+View writes support table, board and timeline layouts; use notion-client's
+views API for other layouts. Renaming a view needs no configuration. If you
+supply one, boards require
 `group_by`, tables may include it, and timelines require `date_property_id`
 instead. For example, given a verified table ID and an explicitly chosen
 template ID:
@@ -359,11 +385,17 @@ reads, redirects or retries.
 
 ## Preparing a batch offline
 
-The optional `notion_core.bulk` module checks up to 100 independent
-operations before the first request. Mix page creates (including children),
-property updates, block appends and updates, schema updates, and normal or
-linked view creation and view updates. This example opens a writer with a
-synthetic token and makes no requests:
+The optional `notion_core.bulk` module is for automation that must not
+lose track of a write: it checks up to 100 independent operations before
+the first request, then attempts each write at most once, calling a
+checkpoint you provide before the attempt and again with its outcome. For a
+handful of writes you do not need to
+journal, a plain loop of `Writer` calls is simpler. A batch can mix page
+creates (including children), property updates, block appends and updates,
+schema updates, and normal or linked view creation and view updates. It
+spaces its own requests at least a third of a second apart without
+changing the writer's interval for later direct calls. This example opens
+a writer with a synthetic token and makes no requests:
 
 ```python
 from notion_core.bulk import Create, Update, prepare
@@ -372,7 +404,7 @@ from notion_core.writes import open_writer
 parent = {"data_source_id": "00000000-0000-4000-8000-000000000001"}
 page_id = "00000000-0000-4000-8000-000000000002"
 changes = {"Done": {"checkbox": True}}
-with open_writer(token="offline-" + "example", min_interval_seconds=0.5) as writer:
+with open_writer(token="offline-" + "example") as writer:
     batch = prepare(
         writer, [Create("a", parent, changes), Update("b", page_id, changes)]
     )
