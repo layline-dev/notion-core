@@ -9,6 +9,8 @@ from uuid import UUID
 
 from notion_core import _checks
 
+__all__ = ["Block", "Document", "DocumentIssue"]
+
 
 def _load(encoded: str) -> dict[str, Any]:
     data: dict[str, Any] = json.loads(encoded)
@@ -17,6 +19,12 @@ def _load(encoded: str) -> dict[str, Any]:
 
 @dataclass(frozen=True, slots=True, repr=False)
 class DocumentIssue:
+    """Where a partial snapshot stops: a `reason`, the affected ID and a path.
+
+    `path` holds zero-based sibling indexes from the root, or
+    `("properties", index)` for a page property.
+    """
+
     reason: str
     affected_id: str
     path: tuple[int, ...] | tuple[str, int]
@@ -24,6 +32,12 @@ class DocumentIssue:
 
 @dataclass(frozen=True, slots=True, repr=False, eq=False)
 class Block:
+    """One block of a snapshot, with its children in wire order.
+
+    `boundary` names a reference the read does not follow, such as
+    `child_page`, or is None. `raw` returns a fresh copy of the block JSON.
+    """
+
     id: str
     parent_id: str
     type: str
@@ -34,11 +48,18 @@ class Block:
 
     @property
     def raw(self) -> dict[str, Any]:
+        """A fresh copy of this block's JSON, without tree edges."""
         return _load(self._encoded)
 
 
 @dataclass(frozen=True, slots=True, repr=False, eq=False)
 class Document:
+    """A detached snapshot of one page, from `Reader.get_document()`.
+
+    `blocks` holds the page's direct children; `issues` lists any gaps a
+    partial read left. All inspection works after the reader is closed.
+    """
+
     page_id: str
     blocks: tuple[Block, ...]
     issues: tuple[DocumentIssue, ...]
@@ -52,17 +73,21 @@ class Document:
 
     @property
     def raw_page(self) -> dict[str, Any]:
+        """A fresh copy of the first page response, previews included."""
         return _load(self._page)
 
     @property
     def properties(self) -> dict[str, Any]:
+        """A fresh copy of the page properties, long lists read in full."""
         return _load(self._properties)
 
     @property
     def is_complete(self) -> bool:
+        """True when `issues` is empty."""
         return not self.issues
 
     def walk(self) -> Iterator[Block]:
+        """Yield every block in pre-order, siblings in wire order."""
         stack = list(reversed(self.blocks))
         while stack:
             node = stack.pop()
@@ -70,6 +95,7 @@ class Document:
             stack.extend(reversed(node.children))
 
     def by_id(self, block_id: str) -> Block:
+        """The block with this ID, ignoring case and dashes; else `KeyError`."""
         if _checks.is_object_id(block_id):
             node = self._index.get(UUID(block_id))
             if node is not None:
@@ -77,6 +103,10 @@ class Document:
         raise KeyError("Block not in this snapshot.")
 
     def plain_text(self) -> str:
+        """A lossy text display of the body, with markers for gaps.
+
+        Not Markdown and not a write format. Treat the text as untrusted.
+        """
         # Block IDs are unique. Index gaps once rather than rebuilding paths
         # or scanning all issues at every node.
         gaps: dict[str, list[str]] = {}

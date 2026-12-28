@@ -37,6 +37,7 @@ MAX_COOLDOWN_SECONDS = 900.0
 _ALIAS = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _UNAVAILABLE = "Shared pacing state is unavailable."
 _UNSAFE = "Shared pacing needs a private directory and file owned by this user."
+_LATE = "Shared pacing could not admit the request within its wait limit."
 
 _TABLE = "CREATE TABLE pacing (key BLOB PRIMARY KEY, ready REAL NOT NULL)"
 # The whole of sqlite_master for a file this module made, by type and name.
@@ -45,8 +46,12 @@ _SCHEMA = [
     ("table", "pacing", "pacing", _TABLE),
 ]
 # Held while a look checks, perhaps creates, and connects to the file, by
-# every pacer in this process whatever its directory; see `_check_file`.
+# every pacer in this process whatever its directory; see `_check_file`. A
+# look waits for it at most as long as the per-look SQLite busy timeout.
 _FILE_LOCK = threading.Lock()
+# The ownership and mode checks rely on POSIX file permissions.
+_POSIX = os.name == "posix"
+_PLATFORM = "Shared pacing needs POSIX file ownership checks and is not supported here."
 
 
 class SharedPacer:
@@ -65,9 +70,15 @@ class SharedPacer:
     grant and its send can send close to another, and a request already
     granted when another process records a cooldown is still sent.
 
-    Invalid settings raise `ValueError`. Nothing is read or written until a
-    session first sends. One pacer may be used by several sessions and
-    threads; each look opens its own SQLite connection.
+    Only processes running as the same OS user can share a pacer: the
+    directory and file must belong to that user, and anyone able to write
+    the state could delay or defeat every other participant.
+
+    Invalid settings raise `ValueError`. On a platform without POSIX file
+    ownership, such as Windows, construction raises `NotImplementedError`.
+    Nothing is read or written until a session first sends. One pacer may
+    be used by several sessions and threads; each look opens its own SQLite
+    connection.
     """
 
     def __init__(
@@ -82,6 +93,8 @@ class SharedPacer:
             or not 0.001 <= interval_seconds <= 30
         ):
             raise ValueError("Invalid shared pacing settings.")
+        if not _POSIX:
+            raise NotImplementedError(_PLATFORM)
         path = Path(directory)
         if not path.is_absolute():
             raise ValueError("Invalid shared pacing settings.")
@@ -132,11 +145,17 @@ class SharedPacer:
         busy: float,
         monotonic: Callable[[], float] | None = None,
         waited: Callable[[float], None] | None = None,
+        deadline: float | None = None,
     ) -> float:
         """Take a turn or record a cooldown; seconds still to wait, or 0.
 
-        Given `monotonic` and `waited`, reports to `waited` how long the look
-        waited for the write transaction, even if it then gave up.
+        Waits at most `busy` seconds for `_FILE_LOCK`, then at most `busy`
+        seconds for the write transaction. Given `deadline` on `monotonic`'s
+        clock, each of the two waits is also cut to the time left just
+        before it starts, and nothing more is started once the deadline has
+        passed. Given `monotonic` and `waited`,
+        reports to `waited` how long the look waited for each lock, even if
+        it then gave up.
         """
         # Imported here so sessions without shared pacing never need sqlite3,
         # which some Python builds leave out.
@@ -145,7 +164,14 @@ class SharedPacer:
         # Connecting under the lock too means a file this process is creating
         # cannot be opened by SQLite until its creating descriptor is closed;
         # mode=rw means SQLite never creates the file itself.
-        with _FILE_LOCK:
+        _lock_file(busy, monotonic, waited, deadline)
+        try:
+            if deadline is not None and monotonic is not None:
+                # The file lock may have used part of the admission's time.
+                left = deadline - monotonic()
+                if left <= 0:
+                    raise ReadError("limited", _LATE)
+                busy = min(busy, left)
             self._check_file()
             db = sqlite3.connect(
                 self._file.as_uri() + "?mode=rw",
@@ -153,7 +179,22 @@ class SharedPacer:
                 timeout=busy,
                 isolation_level=None,
             )
+        finally:
+            _FILE_LOCK.release()
         try:
+            if deadline is not None and monotonic is not None:
+                # Checking and opening the file may have used more of it.
+                left = deadline - monotonic()
+                if left <= 0:
+                    raise ReadError("limited", _LATE)
+                if left < busy:
+                    # Whole milliseconds, rounded down so the wait never
+                    # passes the deadline; rounding to 6 places first absorbs
+                    # float noise, a tolerance below one nanosecond.
+                    ms = math.floor(round(left * 1000, 6))
+                    if ms < 1:
+                        raise ReadError("limited", _LATE)
+                    db.execute(f"PRAGMA busy_timeout = {ms}")
             _begin(db, monotonic, waited)
             try:
                 with self._lock:
@@ -214,7 +255,8 @@ class SharedPacer:
         """Wait for this process's turn, or raise `ReadError` without one.
 
         `sleep` waits between looks; `waited`, if given, is told how long
-        each look waited for the state's write transaction.
+        each look waited for `_FILE_LOCK` and for the state's write
+        transaction, separately.
         """
         deadline = monotonic() + MAX_WAIT_SECONDS
         problem: ReadError | None = None
@@ -226,7 +268,7 @@ class SharedPacer:
                 break
             try:
                 busy = min(_BUSY_SECONDS, remaining)
-                wait = self._transact(None, busy, monotonic, waited)
+                wait = self._transact(None, busy, monotonic, waited, deadline)
             except ReadError as error:
                 problem = error
             except Exception:
@@ -244,11 +286,7 @@ class SharedPacer:
             raise problem
         if unavailable:
             raise ReadError("fatal", _UNAVAILABLE)
-        raise ReadError(
-            "limited",
-            "Shared pacing could not admit the request within its wait limit.",
-            retry_after=late if late else None,
-        )
+        raise ReadError("limited", _LATE, retry_after=late if late else None)
 
     def _defer(
         self,
@@ -267,6 +305,40 @@ class SharedPacer:
         return True
 
 
+def _lock_file(
+    busy: float,
+    monotonic: Callable[[], float] | None,
+    waited: Callable[[float], None] | None,
+    deadline: float | None = None,
+) -> None:
+    """Take `_FILE_LOCK` within `busy` seconds, or refuse the look.
+
+    Given `deadline` on `monotonic`'s clock, the wait is also cut to the
+    time left when it starts, and none is started once it has passed.
+    Reports to `waited` only a wait that took time: the lock is normally
+    free. If reporting fails, a lock taken here is released before the
+    error leaves, so no later look in this process is shut out.
+    """
+    started = monotonic() if monotonic is not None else 0.0
+    if deadline is not None and monotonic is not None:
+        left = deadline - started
+        if left <= 0:
+            raise ReadError("limited", _LATE)
+        busy = min(busy, left)
+    acquired = _FILE_LOCK.acquire(timeout=busy)
+    try:
+        if monotonic is not None and waited is not None:
+            elapsed = monotonic() - started
+            if elapsed > 0:
+                waited(elapsed)
+    except BaseException:
+        if acquired:
+            _FILE_LOCK.release()
+        raise
+    if not acquired:
+        raise ReadError("fatal", _UNAVAILABLE)
+
+
 def _begin(
     db: Any,
     monotonic: Callable[[], float] | None,
@@ -276,8 +348,9 @@ def _begin(
     # EXCLUSIVE, not IMMEDIATE: in rollback-journal mode IMMEDIATE takes only
     # the RESERVED lock, which a reader's SHARED lock does not block, so
     # COMMIT would wait again for that reader, a second, uncounted busy
-    # timeout. Taking the exclusive lock here puts the look's only lock wait
-    # inside this one timed statement and its single busy timeout.
+    # timeout. Taking the exclusive lock here puts the look's only SQLite
+    # lock wait inside this one timed statement and its single busy timeout;
+    # the wait for `_FILE_LOCK` before it is timed separately.
     if monotonic is None or waited is None:
         db.execute("BEGIN EXCLUSIVE")
         return
@@ -307,6 +380,5 @@ def _check_schema(db: Any) -> None:
 
 
 def _private(info: os.stat_result) -> bool:
-    if os.name != "posix":  # pragma: no cover - checked on POSIX only
-        return True
+    # Reached only on POSIX: construction refuses every other platform.
     return info.st_uid == os.geteuid() and not info.st_mode & 0o077

@@ -320,7 +320,9 @@ _TEMPLATES = frozenset({"template_mention_date", "template_mention_user"})
 _DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 _MOMENT = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}(?::[0-9]{2}(?:\.[0-9]+)?)?"
-    r"(?:Z|[+-][0-9]{2}:[0-9]{2})?"
+    # An offset's hours run 00 to 23 and its minutes 00 to 59: Python accepts
+    # +05:99 as 6:39, which is not an offset anyone wrote.
+    r"(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])?"
 )
 
 
@@ -365,7 +367,13 @@ def _known_mention(data: dict[str, Any]) -> bool:
         return isinstance(link, str) and bool(link.strip())
     if sub == "template_mention":
         template = value.get("type")
-        return template in _TEMPLATES and isinstance(value.get(template), str)
+        # Membership hashes its operand: test the type first, so a list or
+        # dict subtype is malformed rather than a TypeError.
+        return (
+            isinstance(template, str)
+            and template in _TEMPLATES
+            and isinstance(value.get(template), str)
+        )
     return True
 
 
@@ -459,9 +467,12 @@ def batch(
         if item_type == "property_item" and isinstance(descriptor, dict):
             check_request_status(descriptor)
             _check_terminal_metadata(descriptor)
-        for item in items:
-            check_request_status(item)
-            _check_terminal_metadata(item)
+    # Each item describes only itself, so it must be complete on every page;
+    # the list and its property descriptor may advertise more until the last.
+    # On the last page the list is checked first, as it always was.
+    for item in items:
+        check_request_status(item)
+        _check_terminal_metadata(item)
     return items, cursor
 
 
@@ -469,7 +480,7 @@ def _check_terminal_metadata(value: dict[str, Any]) -> None:
     # Only the immediate metadata describes this batch, not nested property values.
     check_terminal(value)
     if any(value.get(key, False) is not False for key in ("partial", "is_partial")):
-        raise malformed("Notion's final batch indicates partial results.")
+        raise malformed("Notion's answer indicates partial results.")
 
 
 def _next_cursor(

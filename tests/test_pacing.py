@@ -824,6 +824,273 @@ def test_invalid_settings(private, options):
     assert not list(private.iterdir())
 
 
+def test_platforms_without_posix_ownership_are_refused(private, monkeypatch):
+    monkeypatch.setattr(pacing, "_POSIX", False)
+    with pytest.raises(NotImplementedError) as caught:
+        SharedPacer(private, alias=ALIAS, interval_seconds=1)
+    # Callers that catch RuntimeError for an unusable pacer also catch this.
+    assert isinstance(caught.value, RuntimeError)
+    assert str(private) not in str(caught.value)
+    assert not list(private.iterdir())
+
+
+def _run_bounded(target: Any) -> tuple[bool, float, list[Exception]]:
+    """Run `target` on a thread; whether it finished in 5 s, its time, errors."""
+    errors: list[Exception] = []
+
+    def run() -> None:
+        try:
+            target()
+        except Exception as caught:
+            errors.append(caught)
+
+    worker = threading.Thread(target=run, daemon=True)
+    started = time.monotonic()
+    worker.start()
+    worker.join(timeout=5)
+    return not worker.is_alive(), time.monotonic() - started, errors
+
+
+def test_a_held_file_lock_refuses_within_the_busy_timeout(
+    make_reader, notion, shared, private, monkeypatch
+):
+    assert shared._defer(0)
+    monkeypatch.setattr(pacing, "_BUSY_SECONDS", 0.05)
+    reader = make_reader(shared_pacer=shared)
+    # Another thread of this process is stuck while holding the lock.
+    assert pacing._FILE_LOCK.acquire(timeout=1)
+    try:
+        finished, elapsed, errors = _run_bounded(lambda: reader.get_page(PAGE_ID))
+    finally:
+        pacing._FILE_LOCK.release()
+    assert finished and elapsed < 2
+    assert [type(e) for e in errors] == [ReadError]
+    failure = errors[0]
+    assert isinstance(failure, ReadError) and failure.kind == "fatal"
+    assert failure.__context__ is None and str(private) not in str(failure)
+    assert reader.counters.refused == 1 and reader.counters.attempts == 0
+    assert not notion.requests
+
+
+def test_a_held_file_lock_keeps_a_cooldown_local(shared, clock, monkeypatch):
+    monkeypatch.setattr(pacing, "_BUSY_SECONDS", 0.05)
+    recorded: list[bool] = []
+    assert pacing._FILE_LOCK.acquire(timeout=1)
+    try:
+        finished, elapsed, errors = _run_bounded(
+            lambda: recorded.append(shared._defer(5))
+        )
+    finally:
+        pacing._FILE_LOCK.release()
+    assert finished and elapsed < 2 and not errors
+    assert recorded == [False]
+    # Kept for the next look that can write it.
+    assert shared._pending == WALL_OFFSET + clock.now_monotonic + 5
+
+
+def test_waiting_for_the_file_lock_is_counted(shared, monkeypatch):
+    ticks = iter([10.0, 10.75])
+    waits: list[float] = []
+    monkeypatch.setattr(pacing, "_BUSY_SECONDS", 0.05)
+    assert pacing._FILE_LOCK.acquire(timeout=1)
+    try:
+        with pytest.raises(ReadError):
+            pacing._lock_file(0.05, lambda: next(ticks), waits.append)
+    finally:
+        pacing._FILE_LOCK.release()
+    assert waits == [0.75]
+
+
+class _Interrupted(BaseException):
+    """Stands in for KeyboardInterrupt without stopping the test run."""
+
+
+@pytest.mark.parametrize("fails", ["waited", "clock", "interrupt"])
+def test_a_failed_lock_wait_report_releases_the_file_lock(
+    make_reader, notion, shared, fails
+):
+    ticks = iter([1.0, 2.0])
+
+    def clock() -> float:
+        value = next(ticks, None)
+        if value is None or (fails == "clock" and value == 2.0):
+            raise RuntimeError("clock failed")
+        return value
+
+    def report(seconds: float) -> None:
+        raise _Interrupted if fails == "interrupt" else RuntimeError("report")
+
+    expected = _Interrupted if fails == "interrupt" else RuntimeError
+    with pytest.raises(expected):
+        pacing._lock_file(0.05, clock, report)
+    # The lock was taken and is free again: nothing in this process is stuck.
+    assert pacing._FILE_LOCK.acquire(blocking=False)
+    pacing._FILE_LOCK.release()
+    notion.add("GET", PATH, ok(page()))
+    assert make_reader(shared_pacer=shared).get_page(PAGE_ID) == page()
+
+
+def _connect_timeouts(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    timeouts: list[float] = []
+    real = sqlite3.connect
+
+    def connect(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+        timeouts.append(kwargs["timeout"])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    return timeouts
+
+
+def test_the_transaction_wait_gets_only_the_admission_time_left(shared, monkeypatch):
+    timeouts = _connect_timeouts(monkeypatch)
+    # The file lock took 0.2 s of the 0.25 s left before the deadline.
+    ticks = iter([10.0, 10.2, 10.2, 10.2, 10.2, 10.2])
+    waits: list[float] = []
+    shared._transact(None, 0.25, lambda: next(ticks), waits.append, 10.25)
+    assert timeouts == [pytest.approx(0.05)]
+    # The file lock wait, then the transaction's, each reported once.
+    assert waits == [pytest.approx(0.2), 0.0]
+
+
+def test_no_transaction_wait_starts_after_the_admission_deadline(shared, monkeypatch):
+    timeouts = _connect_timeouts(monkeypatch)
+    ticks = iter([10.0, 10.3, 10.3])
+    with pytest.raises(ReadError) as caught:
+        shared._transact(None, 0.25, lambda: next(ticks), [].append, 10.25)
+    assert caught.value.kind == "limited"
+    assert not timeouts
+    assert pacing._FILE_LOCK.acquire(blocking=False)
+    pacing._FILE_LOCK.release()
+
+
+class _SetupClock:
+    """A monotonic clock that a test moves while the state file is opened."""
+
+    def __init__(self, now: float) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class _Recording:
+    """A state connection that records the statements it runs."""
+
+    def __init__(self, db: sqlite3.Connection, statements: list[str]) -> None:
+        self._db = db
+        self._statements = statements
+
+    def execute(self, sql: str, *args: Any) -> sqlite3.Cursor:
+        self._statements.append(sql)
+        return self._db.execute(sql, *args)
+
+    def close(self) -> None:
+        self._db.close()
+
+
+def _slow_setup(
+    monkeypatch: pytest.MonkeyPatch, clock: _SetupClock, setup: float
+) -> list[str]:
+    statements: list[str] = []
+    real = sqlite3.connect
+
+    def connect(*args: Any, **kwargs: Any) -> _Recording:
+        clock.now += setup  # Checking and opening the file took this long.
+        return _Recording(real(*args, **kwargs), statements)
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    return statements
+
+
+def test_no_transaction_starts_once_setup_used_up_the_admission(shared, monkeypatch):
+    clock = _SetupClock(10.0)
+    statements = _slow_setup(monkeypatch, clock, 0.3)
+    with pytest.raises(ReadError) as caught:
+        shared._transact(None, 0.25, clock, [].append, 10.25)
+    assert caught.value.kind == "limited"
+    assert not any(s.startswith("BEGIN") for s in statements)
+    assert pacing._FILE_LOCK.acquire(blocking=False)
+    pacing._FILE_LOCK.release()
+
+
+def test_setup_time_shortens_the_transaction_wait_again(shared, monkeypatch):
+    clock = _SetupClock(10.0)
+    statements = _slow_setup(monkeypatch, clock, 0.2)
+    shared._transact(None, 0.25, clock, [].append, 10.25)
+    begin = next(i for i, s in enumerate(statements) if s.startswith("BEGIN"))
+    assert statements[:begin] == ["PRAGMA busy_timeout = 50"]
+
+
+@pytest.mark.parametrize("setup, pragma", [(0.2, 50), (0.1996, 50), (0.2498, 0)])
+def test_the_transaction_wait_never_rounds_past_the_deadline(
+    shared, monkeypatch, setup, pragma
+):
+    clock = _SetupClock(10.0)
+    statements = _slow_setup(monkeypatch, clock, setup)
+    if pragma:
+        shared._transact(None, 0.25, clock, [].append, 10.25)
+        begin = next(i for i, s in enumerate(statements) if s.startswith("BEGIN"))
+        assert statements[:begin] == [f"PRAGMA busy_timeout = {pragma}"]
+    else:
+        # Less than one whole millisecond left: no transaction wait starts.
+        with pytest.raises(ReadError) as caught:
+            shared._transact(None, 0.25, clock, [].append, 10.25)
+        assert caught.value.kind == "limited"
+        assert not any(s.startswith("BEGIN") for s in statements)
+    assert pacing._FILE_LOCK.acquire(blocking=False)
+    pacing._FILE_LOCK.release()
+
+
+class _RecordingLock:
+    """Stands in for `_FILE_LOCK`, recording each timeout it is given."""
+
+    def __init__(self) -> None:
+        self.timeouts: list[float] = []
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        self.timeouts.append(timeout)
+        return True
+
+    def release(self) -> None:
+        pass
+
+
+@pytest.mark.parametrize(
+    "now, expected", [(10.0, 0.05), (10.2001, 0.0499), (10.2, 0.05)]
+)
+def test_the_file_lock_wait_is_cut_to_the_admission_time_left(
+    monkeypatch, now, expected
+):
+    lock = _RecordingLock()
+    monkeypatch.setattr(pacing, "_FILE_LOCK", lock)
+    pacing._lock_file(0.05, lambda: now, [].append, 10.25)
+    assert lock.timeouts == [pytest.approx(expected)]
+
+
+def test_no_file_lock_wait_starts_after_the_admission_deadline(monkeypatch):
+    lock = _RecordingLock()
+    monkeypatch.setattr(pacing, "_FILE_LOCK", lock)
+    with pytest.raises(ReadError) as caught:
+        pacing._lock_file(0.05, lambda: 10.25, [].append, 10.25)
+    assert caught.value.kind == "limited"
+    assert not lock.timeouts
+
+
+def test_without_a_deadline_the_file_lock_wait_is_unchanged(monkeypatch):
+    lock = _RecordingLock()
+    monkeypatch.setattr(pacing, "_FILE_LOCK", lock)
+    pacing._lock_file(0.25, lambda: 99.0, [].append)
+    assert lock.timeouts == [0.25]
+
+
+def test_an_admission_passes_its_deadline_to_the_file_lock(shared, monkeypatch):
+    lock = _RecordingLock()
+    monkeypatch.setattr(pacing, "_FILE_LOCK", lock)
+    shared._transact(None, 0.25, lambda: 10.2, [].append, 10.25)
+    assert lock.timeouts == [pytest.approx(0.05)]
+
+
 def test_relative_or_odd_directories_are_refused():
     for directory in ("relative/dir", b"/bytes", None):
         with pytest.raises(ValueError):

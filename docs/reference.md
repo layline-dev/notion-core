@@ -134,13 +134,15 @@ Each answer is checked before anything in it is returned.
   encoded as UTF-8, has not been seen before in the same iteration, and
   does not contain the token as given or once percent-decoded. The cursor
   is sent exactly as received. With `has_more` false, `next_cursor` must be
-  null or absent. For queries, block children and property lists, the final
-  batch, its returned items and any property descriptor must not advertise
-  more results: `next_cursor`, `next_url` and `incomplete_reason` must be
-  null or absent, and `has_more`, `partial` and `is_partial` must be false
-  when present. The same `request_status` checks apply to these items and
-  descriptors. These general checks do not inspect nested property values;
-  explicit property selection adds the checks above. An
+  null or absent. For queries, block children and property lists, every
+  returned item, on every batch (skipped `data_source` results are not
+  returned), and the final batch and any final property descriptor must
+  not advertise more results: `next_cursor`, `next_url` and
+  `incomplete_reason` must be null or absent, and `has_more`, `partial` and
+  `is_partial` must be false when present. The same `request_status`
+  checks apply to these items and descriptors. These general checks do not
+  inspect nested property values; explicit property selection adds the
+  checks above. An
   intermediate property descriptor may include `next_url`; the reader
   follows only the list cursor, never the URL.
 - `request_status`, when present at the top level of an answer (a list, a
@@ -236,9 +238,11 @@ reader = open_reader(
 ## Request events, counters and budget
 
 `on_request`, given to `open_reader()`, `open_writer()` or `open_session()`,
-is called with one `RequestEvent` after every HTTP attempt has ended,
-successful or not, before the result is checked or returned. Retries are
-separate attempts. A `RequestEvent` is a frozen dataclass with:
+is called with one `RequestEvent` after every attempt has ended,
+successful or not, before the result is checked or returned. An attempt is
+one call into the SDK, which sends one HTTP request (the SDK's own retries
+are off); see below for a call that fails first. Retries are separate
+attempts. A `RequestEvent` is a frozen dataclass with:
 
 - `endpoint`: one of `databases.retrieve`, `databases.create`,
   `data_sources.retrieve`, `data_sources.update`, `data_sources.query`,
@@ -275,13 +279,17 @@ callback quick: it delays the caller.
 
 | Field | Counts |
 |---|---|
-| `attempts` | HTTP attempts sent, retries included |
+| `attempts` | Attempts made, retries included: SDK calls, each normally one HTTP request |
 | `succeeded` | Attempts Notion answered successfully, even if the answer then failed a check |
 | `failed` | Failed attempts, as a read-only mapping from `ReadError` kind to count |
 | `rate_limited` | Attempts with `rate_limited` set on their event |
 | `refused` | Requests or retries not sent because of the budget, shared pacing or a request from the callback |
-| `waited_seconds` | Seconds slept for `min_interval_seconds`, shared pacing and retry waits, plus seconds shared pacing waited for the lock on its state, including before a refusal |
+| `waited_seconds` | Seconds slept for `min_interval_seconds`, shared pacing and retry waits, plus seconds shared pacing waited for its locks, including before a refusal |
 | `observer_errors` | Exceptions the callback raised |
+
+A snapshot describes one session in one process at the moment it was taken.
+It is not shared between processes and cannot be pickled; send its fields
+instead.
 
 One attempt is one call into the SDK. If that call fails before an HTTP
 request is built, it still counts in `attempts` and uses the budget, and
@@ -327,8 +335,12 @@ integration, and distinct aliases for different integrations:
   make it secret.
 - `interval_seconds`: from 0.001 to 30.
 
-Invalid settings raise `ValueError`. Nothing is read or written until the
-first attempt. The pacer keeps one SQLite file, `notion-pacing.sqlite3`, in
+Invalid settings raise `ValueError`. Shared pacing needs POSIX file
+ownership and permissions: on other platforms, such as Windows,
+constructing a `SharedPacer` raises `NotImplementedError` (a
+`RuntimeError`). Nothing else in the package needs a `SharedPacer`.
+
+Nothing is read or written until the first attempt. The pacer keeps one SQLite file, `notion-pacing.sqlite3`, in
 the directory, created with mode 0600 and holding only the alias digest and
 a wall-clock deadline. One pacer may serve several sessions and threads.
 Only shared pacing needs Python's `sqlite3` module.
@@ -348,14 +360,22 @@ What it guarantees, for processes using the same directory and alias:
   passed. It extends the shared deadline and never shortens it. A missing
   or unreadable `Retry-After` adds no cooldown. At most 900 seconds is
   recorded from one answer; the session that received it still sees the
-  full value in `retry_after`.
+  full value in `retry_after`. Other sessions may therefore send again after
+  900 seconds even when Notion asked for longer. When the shared state is
+  available, a remaining cooldown longer than the 30-second wait bound
+  refuses their attempts with kind `limited`, not `fatal`; a failure to use
+  the state is still `fatal`, as described below.
 - Waits are bounded. One admission waits at most 30 seconds in total and
-  looks at most 64 times, each look waiting at most 0.25 seconds for
-  another process's transaction. A wait that would pass the bound is not
+  looks at most 64 times. Each look waits at most 0.25 seconds for the lock
+  this process holds while it checks and opens the state file, and at most
+  0.25 seconds for another process's transaction, each cut to the time the
+  admission has left when it starts; either wait running out refuses the
+  attempt with kind `fatal`. A file system call already in
+  progress is not interrupted. A wait that would pass the bound is not
   started: the attempt is refused with kind `limited` and `retry_after` set
   to the remaining cooldown when it is known. Time slept between looks and
-  time each look or recorded cooldown waited for the lock on the state are
-  counted in `waited_seconds`, also when the attempt is then refused.
+  time each look or recorded cooldown waited for either lock are counted in
+  `waited_seconds`, also when the attempt is then refused.
 - It fails closed. If the directory or file is not private, is a symbolic
   link or is missing, or the state cannot be read or updated (locked too
   long, not a database, an invalid stored deadline), nothing is sent: a
@@ -370,8 +390,12 @@ What it guarantees, for processes using the same directory and alias:
 
 What it does not protect:
 
-- Processes running as different OS users cannot share it: the directory
-  and file must belong to one user and admit no one else. Processes on
+- Processes running as different OS users cannot share it, by design: the
+  directory and file must belong to one user and admit no one else, because
+  anyone able to write the state could delay or defeat every other
+  participant. Run agents that must share one integration's rate under one
+  OS user, or coordinate them through a service of your own. Do not make the
+  directory group-writable. Processes on
   different machines, or with different directories or aliases, do not
   coordinate.
 - It is not a lock: it cannot recall an admitted request, guarantee
@@ -382,8 +406,6 @@ What it does not protect:
 - Deleting or replacing the file while sessions run loses recorded
   cooldowns. A crashed process leaves committed state intact; SQLite rolls
   back an unfinished transaction.
-- Windows file permissions are not checked; keep the directory private
-  yourself there.
 
 ## Logging
 
@@ -544,8 +566,8 @@ mappings are required; one may be empty. Supply only the following changes:
   neither parses nor evaluates it. Both the receipt and readback must match
   the exact expression, including whitespace.
 
-For a cross-source change only, pass a second complete reviewed `Schema`
-as `related`. The two data sources must be distinct but may share a database.
+For a cross-source change only, pass a complete `Schema` snapshot of the
+other data source as `related`. The two data sources must be distinct but may share a database.
 Supply exactly one addition and `updates={}`. Bulk operations do not accept
 cross-source changes.
 
@@ -554,14 +576,14 @@ cross-source changes.
   {"synced_property_name": "Group"}}}}`. Reserve `Items` on the primary
   source and `Group` on the related source. Send neither a reverse entry
   nor a generated ID. Both sides must point back to each other by name and
-  ID and target the reviewed sources and databases. Existing one-way
+  ID and target the sources and databases of the two snapshots. Existing one-way
   relations cannot be converted. No rows are written.
 - To sum across an existing relation, use `additions={"Total": {"rollup":
   {"relation_property_id": rel_id, "rollup_property_id": number_id,
   "function": "sum"}}}`. Use exact property IDs, including percent escapes:
   the relation belongs to `expected`, the number to `related`. Returned
   names, if present, must agree. To sum over the new reverse relation above,
-  review fresh snapshots, swap the source roles and use the generated ID
+  read fresh snapshots, swap the source roles and use the generated ID
   of `Group` as `rel_id` in a separate call.
 
 Each complete snapshot and the PATCH body are limited to 500,000 bytes of
@@ -637,10 +659,13 @@ or automatic splitting.
   inline `children` (an empty list is allowed; `has_children: true` alone
   is allowed on the anchor or a neighbor). The structural checks are
   limited to: span type and payload object, boolean styles, known colors,
-  string `plain_text` and `href`, text content and link, equation
+  `plain_text` and `href` (both optional; when present, `plain_text` is a
+  string and `href` a string or null), text content and link, equation
   expression, and for mentions an ID (and a matching `object`, if present)
   for `page`, `user`, `database` and `data_source`; a valid ISO date or
-  timestamp `start`, an `end` of the same kind or null, and a string or
+  timestamp `start` (a timestamp offset is `Z` or `+HH:MM`/`-HH:MM` with
+  hours 00 to 23 and minutes 00 to 59), an `end` of the same kind or null,
+  and a string or
   null `time_zone` for `date`; a non-blank `url` for `link_preview` and
   `href` for `link_mention`; and a known `template_mention` subtype with a
   string value. Other mention subtypes need only an object payload. This

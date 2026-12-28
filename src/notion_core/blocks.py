@@ -1,10 +1,11 @@
 """Pure builders for native Notion text spans and child blocks."""
 
-from typing import Any
+from typing import Any, TypeAlias
 
 from notion_core import _write_payloads as _payloads
 
 __all__ = [
+    "Content",
     "text",
     "paragraph",
     "heading",
@@ -14,6 +15,9 @@ __all__ = [
     "quote",
     "divider",
 ]
+
+# A block's text: a plain string, or a sequence of spans from `text()`.
+Content: TypeAlias = _payloads.Content
 
 
 def text(
@@ -47,38 +51,45 @@ def text(
     return _payloads.span(raw)
 
 
-def _block(kind: str, content: _payloads.Content, **fields: Any) -> dict[str, Any]:
+def _block(kind: str, content: Content, **fields: Any) -> dict[str, Any]:
     rich = [text(content)] if isinstance(content, str) else _payloads.spans(content)
     return {"object": "block", "type": kind, kind: {"rich_text": rich, **fields}}
 
 
-def paragraph(content: _payloads.Content) -> dict[str, Any]:
+def paragraph(content: Content) -> dict[str, Any]:
+    """Build a paragraph block. Invalid content raises `ValueError`."""
     return _block("paragraph", content)
 
 
-def heading(content: _payloads.Content, *, level: int = 2) -> dict[str, Any]:
+def heading(content: Content, *, level: int = 2) -> dict[str, Any]:
+    """Build a heading block of `level` 1, 2 or 3; otherwise `ValueError`."""
     if type(level) is not int or level not in (1, 2, 3):
         raise ValueError
     return _block(f"heading_{level}", content)
 
 
-def bulleted_item(content: _payloads.Content) -> dict[str, Any]:
+def bulleted_item(content: Content) -> dict[str, Any]:
+    """Build a bulleted list item. Invalid content raises `ValueError`."""
     return _block("bulleted_list_item", content)
 
 
-def numbered_item(content: _payloads.Content) -> dict[str, Any]:
+def numbered_item(content: Content) -> dict[str, Any]:
+    """Build a numbered list item. Invalid content raises `ValueError`."""
     return _block("numbered_list_item", content)
 
 
-def to_do(content: _payloads.Content, *, checked: bool = False) -> dict[str, Any]:
+def to_do(content: Content, *, checked: bool = False) -> dict[str, Any]:
+    """Build a to-do block; `checked` must be a bool, else `ValueError`."""
     if type(checked) is not bool:
         raise ValueError
     return _block("to_do", content, checked=checked)
 
 
-def quote(content: _payloads.Content) -> dict[str, Any]:
+def quote(content: Content) -> dict[str, Any]:
+    """Build a quote block. Invalid content raises `ValueError`."""
     return _block("quote", content)
 
 
 def divider() -> dict[str, Any]:
+    """Build a divider block."""
     return {"object": "block", "type": "divider", "divider": {}}

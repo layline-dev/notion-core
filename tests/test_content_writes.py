@@ -1507,7 +1507,7 @@ def status(item, **flags):
         listing([stored(4), stored(5, "Later")], type="page"),
         listing([stored(4), None]),
         {"object": "list", "results": {"0": stored(4)}},
-        # C1: partial or unfinished flags nested in request_status, anywhere.
+        # Partial or unfinished flags nested in request_status, anywhere.
         listing([stored(4), other(5)], request_status=COMPLETE | {"partial": True}),
         listing([stored(4), other(5)], request_status=COMPLETE | {"is_partial": 1}),
         listing([stored(4), other(5)], request_status=COMPLETE | {"incomplete": None}),
@@ -1519,14 +1519,14 @@ def status(item, **flags):
         listing([status(stored(4), partial="no"), other(5)]),
         listing([stored(4), status(stored(5, "Later"), incomplete=True)]),
         listing([stored(4), status(other(5), has_more=None)]),
-        # C2: no paragraph in the receipt may carry inline children.
+        # No paragraph in the receipt may carry inline children.
         listing([inline(stored(3, "Earlier"), [LINE]), stored(4)]),
         listing([inline(stored(3, "Earlier", has_children=True), [LINE]), stored(4)]),
         listing([stored(4), inline(stored(5, "Later"), [None])]),
         listing([stored(4), inline(stored(5, "Later"), [PARA])]),
         listing([stored(4), inline(stored(5, "Later", has_children=True), [LINE])]),
         listing([inline(stored(4), [None]), other(5)]),
-        # C3: known mention subtypes need their identifying fields.
+        # Known mention subtypes need their identifying fields.
         listing([stored(4), spanned(5, mention("page", {"id": "page-1"}))]),
         listing([stored(4), spanned(5, mention("page", {}))]),
         listing([stored(4), spanned(5, mention("user", {"object": "user"}))]),
@@ -1555,6 +1555,19 @@ def status(item, **flags):
         listing([stored(4), spanned(5, mention("link_preview", {"url": None}))]),
         listing([stored(4), spanned(5, mention("link_mention", {}))]),
         listing([stored(4), spanned(5, mention("template_mention", {"type": "x"}))]),
+        *(
+            listing([stored(4), spanned(5, mention("template_mention", {"type": sub}))])
+            for sub in ([], {}, ["template_mention_date"], 5, None)
+        ),
+        *(
+            listing([stored(4), spanned(5, mention("date", dates))])
+            for dates in (
+                {"start": "2026-01-02T10:00+05:99"},
+                {"start": "2026-01-02T10:00:00+05:60"},
+                {"start": "2026-01-02T10:00:00.000-24:00"},
+                {"start": "2026-01-02T10:00Z", "end": "2026-01-02T11:00+01:75"},
+            )
+        ),
         listing(
             [
                 stored(4),
@@ -1675,6 +1688,9 @@ VALID_MENTIONS = [
         {"start": "2026-01-02T10:00:00.000+00:00", "end": "2026-01-02T11:00:00Z"},
     ),
     mention("date", {"start": "2026-01-02T10:00:00", "time_zone": "Europe/Paris"}),
+    mention(
+        "date", {"start": "2026-01-02T10:00+05:30", "end": "2026-01-02T11:00-23:59"}
+    ),
     mention("link_preview", {"url": "https://example.org/preview"}),
     mention("link_mention", {"href": "https://example.org/mention"}),
     mention(

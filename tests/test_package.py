@@ -1,3 +1,4 @@
+import importlib
 import subprocess
 import sys
 from importlib import metadata, resources
@@ -12,12 +13,62 @@ def test_public_names() -> None:
         "Reader",
         "RequestCounters",
         "RequestEvent",
+        "RequestObserver",
         "Schema",
         "__version__",
         "open_reader",
     ]
     for name in notion_core.__all__:
         assert getattr(notion_core, name) is not None
+
+
+PUBLIC_MODULES = {
+    "blocks": [
+        "Content",
+        "bulleted_item",
+        "divider",
+        "heading",
+        "numbered_item",
+        "paragraph",
+        "quote",
+        "text",
+        "to_do",
+    ],
+    "bulk": [
+        "AppendChildren",
+        "Batch",
+        "Create",
+        "CreateLinkedView",
+        "CreateView",
+        "Operation",
+        "Report",
+        "Result",
+        "Update",
+        "UpdateBlock",
+        "UpdateSchema",
+        "UpdateView",
+        "prepare",
+    ],
+    "document": ["Block", "Document", "DocumentIssue"],
+    "media": [
+        "UploadReference",
+        "file_block",
+        "files_entry",
+        "image_block",
+        "page_cover",
+    ],
+    "pacing": ["SharedPacer"],
+    "schema": ["Change", "Property", "Schema"],
+    "values": ["DateRange", "decode", "encode", "validate"],
+}
+
+
+def test_every_public_module_lists_its_names() -> None:
+    for name, expected in PUBLIC_MODULES.items():
+        module = importlib.import_module(f"notion_core.{name}")
+        assert sorted(module.__all__) == expected, name
+        for exported in module.__all__:
+            assert getattr(module, exported) is not None, f"{name}.{exported}"
 
 
 def test_reader_contract() -> None:

@@ -150,6 +150,7 @@ def test_raw_property_nested_key_conversion(notion):
 def test_public_surface() -> None:
     assert sorted(writes.__all__) == [
         "Session",
+        "UploadStream",
         "WriteError",
         "Writer",
         "open_session",

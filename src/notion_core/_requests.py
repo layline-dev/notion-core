@@ -23,7 +23,10 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class RequestEvent:
-    """One HTTP attempt, reported after it ended.
+    """One attempt, reported after it ended.
+
+    An attempt is one call into the SDK, which sends one HTTP request unless
+    it fails before building it.
 
     - `endpoint`: the endpoint family, such as `pages.retrieve`; `other` for
       a path this package does not name.
@@ -52,7 +55,9 @@ def _no_failures() -> Mapping[Kind, int]:
 class RequestCounters:
     """A snapshot of one session's counters. Later requests do not change it.
 
-    - `attempts`: HTTP attempts sent, retries included.
+    It belongs to one process and cannot be pickled; send its fields instead.
+
+    - `attempts`: attempts made (SDK calls), retries included.
     - `succeeded`: attempts Notion answered successfully. The answer may
       still fail the package's checks afterwards.
     - `failed`: failed attempts by `ReadError` kind.
@@ -60,7 +65,7 @@ class RequestCounters:
     - `refused`: requests or retries not sent because of the budget, shared
       pacing, or a request made from inside the observer.
     - `waited_seconds`: time slept for pacing, shared pacing and retries,
-      and time shared pacing waited for the lock on its state.
+      and time shared pacing waited for its locks.
     - `observer_errors`: exceptions raised by the observer and dropped.
     """
 
@@ -74,6 +79,8 @@ class RequestCounters:
 
 
 Observer = Callable[[RequestEvent], None]
+# The public name for the `on_request` callback type.
+RequestObserver = Observer
 
 # (method, path segments after /v1/, family). "*" stands for one ID segment.
 _ROUTES: tuple[tuple[str, tuple[str, ...], str], ...] = (

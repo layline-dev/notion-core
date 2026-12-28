@@ -37,12 +37,14 @@ class UploadReference:
 
 
 def page_cover(upload: UploadReference) -> dict[str, Any]:
+    """The `cover` value that shows an upload. Anything else is `ValueError`."""
     if type(upload) is not UploadReference:
         raise ValueError
     return {"type": "file_upload", "file_upload": {"id": upload.id}}
 
 
 def files_entry(upload: UploadReference, *, name: str | None = None) -> dict[str, Any]:
+    """One entry for a files property, optionally with a display `name`."""
     entry = page_cover(upload)
     if name is not None:
         entry["name"] = _write_payloads.filename(name)
@@ -60,10 +62,12 @@ def _block(kind: str, upload: UploadReference, caption: str | None) -> dict[str,
 def image_block(
     upload: UploadReference, *, caption: str | None = None
 ) -> dict[str, Any]:
+    """An image block showing an upload, with an optional plain caption."""
     return _block("image", upload, caption)
 
 
 def file_block(
     upload: UploadReference, *, caption: str | None = None
 ) -> dict[str, Any]:
+    """A file block showing an upload, with an optional plain caption."""
     return _block("file", upload, caption)

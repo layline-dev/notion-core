@@ -28,7 +28,12 @@ These are the parts most likely to matter:
   pass. Query filters and the content Notion returns are application data
   and are not inspected. Redirects are not followed, and unless
   `trust_env=True` is passed, proxy settings from the environment are
-  ignored. Report any path that sends or shows the token elsewhere.
+  ignored; a proxy you enable that way carries the request, token
+  included, as its configuration allows. Report any path that sends or
+  shows the token elsewhere.
+- **Shared pacing state.** `SharedPacer` refuses a directory or file that
+  another OS user owns or can access, and refuses platforms without POSIX
+  file ownership. Report a way to make it use state another user controls.
 - **Logging by other libraries.** httpx and httpcore log through the
   application's logging configuration. httpx's request lines (at `INFO`)
   hold object IDs, property IDs and cursors; httpcore's `DEBUG` records hold

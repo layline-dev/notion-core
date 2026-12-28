@@ -6,59 +6,7 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
-### Added
-
-- `open_reader()` and `open_writer()` accept `on_request`, called with a
-  `RequestEvent` after every HTTP attempt: endpoint family, method, status,
-  duration, attempt number, whether it was rate limited and `Retry-After`.
-  Events carry no URL, ID, body, header or token. An exception the callback
-  raises is dropped and counted, and never changes the request's outcome.
-- `Reader.counters` and `Writer.counters` return a `RequestCounters`
-  snapshot: attempts, successes, failures by kind, rate-limited attempts,
-  refused requests, seconds waited and callback errors.
-- `request_budget` caps the HTTP attempts a session sends. A read past it
-  raises `ReadError` (`fatal`); a write raises `WriteError` (`fatal`,
-  `not_sent`). Nothing is sent.
-- `notion_core.writes.open_session()` returns a `Session` whose reader and
-  writer share one connection, pacing clock, budget and counters, and close
-  together. Writes stay single-attempt.
-- `notion_core.pacing.SharedPacer` paces sessions in separate processes of
-  one OS user through a SQLite file in a private directory: turns are
-  granted at least the configured interval apart, bounding the average
-  request rate, and a `Retry-After` seen by one delays the others' later
-  turns. A granted request is sent without a further check, so a process
-  delayed after its grant can send close to another, and a request already
-  granted when a cooldown is recorded is still sent. Waits are bounded,
-  seconds spent waiting for the shared state's lock count as waited, and
-  the pacer fails closed when its state cannot be used. Pass it as
-  `shared_pacer`.
-- `RequestEvent` and `RequestCounters` are exported from the package root.
-  None of these options is on by default; without them, reads, writes,
-  defaults and errors are unchanged.
-
-- `Writer.update_schema()` can add plain number and ordered select properties,
-  verifying the format, option names and assigned IDs on readback.
-- `Writer.update_schema()` can add formulas with exact expression checks.
-  With a second reviewed `Schema` passed as `related`, it can add a new
-  reciprocal relation or a sum rollup across data sources, checking both
-  sources before and after the single PATCH.
-
-### Fixed
-
-- `Writer.append_children()` with `after` no longer rejects a receipt that
-  also lists neighboring siblings when one simple paragraph (a single text
-  span, no nested children) was sent. It returns only the one result that
-  matches the sent content under the requested parent, directly after the
-  anchor when the anchor is listed. Ambiguous, contradictory, partial or
-  malformed receipts are still `malformed` with outcome `unknown`, including
-  partial flags in any `request_status`, inline children on any paragraph,
-  and a neighboring paragraph whose rich text or known mention fails the
-  documented structural checks. Matching content does not prove the
-  returned ID is new, and the adjacency check is conservative: compare or
-  read the parent's children to confirm identity and order. Other appends
-  still require one result per sent block.
-
-## [0.3.0] - 2026-12-20
+## [0.3.0] - 2026-12-28
 
 ### Added
 
@@ -69,9 +17,49 @@ All notable changes to this project are recorded here. The format follows
 - `Reader.query_pages()` and `Reader.get_page()` accept `filter_properties`
   to request and check specific page properties by exact name or ID.
 - `Writer.update_schema()` checks a snapshot before one targeted PATCH for
-  rich text, reciprocal self-relations or Status options and verifies a fresh readback.
+  rich text, reciprocal self-relations or Status options and verifies a fresh
+  readback. It can also add plain number and ordered select properties,
+  verifying the format, option names and assigned IDs on readback, and
+  formulas with exact expression checks. With a `Schema` of a second data
+  source passed as `related`, it can add a new reciprocal relation or a sum
+  rollup across data sources, checking both sources before and after the
+  single PATCH.
 - `Writer.create_linked_view()` creates a linked database and view of an
   existing source on a page, optionally after a specified block, in one POST.
+- `open_reader()` and `open_writer()` accept `on_request`, called with a
+  `RequestEvent` after every attempt: endpoint family, method, status,
+  duration, attempt number, whether it was rate limited and `Retry-After`.
+  An attempt is one SDK call, normally one HTTP request. Events carry no
+  URL, ID, body, header or token. An exception the callback raises is
+  dropped and counted, and never changes the request's outcome.
+- `Reader.counters` and `Writer.counters` return a `RequestCounters`
+  snapshot: attempts, successes, failures by kind, rate-limited attempts,
+  refused requests, seconds waited and callback errors.
+- `request_budget` caps the attempts a session makes. A read past it raises
+  `ReadError` (`fatal`); a write raises `WriteError` (`fatal`, `not_sent`).
+  Nothing is sent.
+- `notion_core.writes.open_session()` returns a `Session` whose reader and
+  writer share one connection, pacing clock, budget and counters, and close
+  together. Writes stay single-attempt.
+- `notion_core.pacing.SharedPacer` paces sessions in separate processes of
+  one OS user through a SQLite file in a private directory: turns are
+  granted at least the configured interval apart, bounding the average
+  request rate, and a `Retry-After` seen by one delays the others' later
+  turns, for at most 900 seconds. A granted request is sent without a
+  further check, so a process delayed after its grant can send close to
+  another, and a request already granted when a cooldown is recorded is
+  still sent. Waits are bounded, including the wait for the lock a process
+  takes while opening the state, and count as waited; the pacer fails
+  closed when its state cannot be used. It needs POSIX file permissions:
+  on other platforms, such as Windows, construction raises
+  `NotImplementedError`. Pass it as `shared_pacer`.
+- `RequestEvent`, `RequestCounters` and `RequestObserver` (the `on_request`
+  callback type) are exported from the package root. None of these options
+  is on by default; without them, reads, writes, defaults and errors are
+  unchanged.
+- Public names for types used in signatures: `blocks.Content`,
+  `bulk.Operation` and `writes.UploadStream`. `schema`, `document` and
+  `values` now list their public names in `__all__`.
 
 ### Fixed
 
@@ -80,10 +68,25 @@ All notable changes to this project are recorded here. The format follows
   instead of relying on a potentially truncated value. Raw `get_page()`
   without property selection still preserves these markers.
 - `query_pages()`, `iter_block_children()` and paginated `iter_property_items()`
-  now reject contradictory completion metadata on the final batch, its items
-  and property descriptors. This applies even without `filter_properties`.
-  Handle `ReadError` (`malformed` or `incomplete`) before using earlier batches;
-  no items from the failing batch are yielded.
+  now reject contradictory completion metadata on every returned item of
+  every batch, and on the final batch and its property descriptor. This applies even
+  without `filter_properties`. Handle `ReadError` (`malformed` or
+  `incomplete`) before using earlier batches; no items from the failing
+  batch are yielded.
+- `Writer.append_children()` with `after` no longer rejects a receipt that
+  also lists neighboring siblings when one simple paragraph (a single text
+  span, no nested children) was sent. It returns only the one result that
+  matches the sent content under the requested parent, directly after the
+  anchor when the anchor is listed. Ambiguous, contradictory, partial or
+  malformed receipts are still `malformed` with outcome `unknown`, including
+  partial flags in any `request_status`, inline children on any paragraph,
+  a neighboring paragraph whose rich text or known mention fails the
+  documented structural checks, a date mention whose timestamp offset is
+  out of range (such as `+05:99`), and a template mention whose subtype is
+  not a string. Matching content does not prove the returned ID is new, and
+  the adjacency check is conservative: compare or read the parent's
+  children to confirm identity and order. Other appends still require one
+  result per sent block.
 
 ## [0.2.0] - 2026-12-20
 
